@@ -1,6 +1,6 @@
 syntax = "proto3";
 package atlas;
-option go_package = "atlas/proto";
+option go_package = "github.com/Vishwa173/Atlas/proto";
 
 enum Err { OK = 0; WRONG_LEADER = 1; TIMEOUT = 2; NOT_FOUND = 3; }
 

@@ -6,3 +6,6 @@
 /tmp/
 .vscode/
 .idea/
+
+# private notes
+/docs/

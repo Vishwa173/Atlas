@@ -1,27 +1,152 @@
 # Atlas
 
-A replicated, linearizable key-value store in Go: an LSM-tree storage engine
-replicated with Raft consensus, served over gRPC.
+**A replicated, linearizable key-value store written in Go.**
 
-> Work in progress. See [docs/PLAN.md](docs/PLAN.md).
+Atlas runs as a cluster of 3 or 5 nodes that together behave like a single key-value
+store. Each node persists data in its own LSM-tree storage engine, and the nodes agree
+on the order of every write using the Raft consensus algorithm. Clients talk to the
+cluster over gRPC.
 
-## Layout
+> **Status:** under active development. See the [roadmap](#roadmap) for progress.
+
+---
+
+## Goals
+
+- **Linearizable:** every operation appears to take effect at a single instant between
+  its call and its return, as if there were only one copy of the data.
+- **Fault tolerant:** a cluster of `2f + 1` nodes keeps serving through `f` crashed or
+  partitioned nodes, and never loses an acknowledged write.
+- **Durable:** each node survives `kill -9` and power loss through a checksummed
+  write-ahead log and careful `fsync` ordering.
+- **Exactly-once writes:** retried client requests are deduplicated, so a `Put` never
+  applies twice.
+- **Verified:** correctness is checked with model-based tests, crash tests, simulated
+  network faults and linearizability checking with
+  [Porcupine](https://github.com/anishathalye/porcupine).
+
+## Architecture
 
 ```
-cmd/atlas-server   node binary
-cmd/atlas-cli      client + load generator
-internal/storage   LSM engine (WAL, MemTable, SSTables, Bloom, compaction)
-internal/raft      Raft consensus
-internal/kv        KV service on top of Raft + storage
-proto/             gRPC definitions
-test/              linearizability + crash tests
-bench/             benchmarks
-deploy/            cluster scripts
+                 ┌──────────────────────── Node (leader) ────────────────────────┐
+                 │                                                               │
+  client ──gRPC──▶  KV service      Get / Put / Delete, client dedup table       │
+                 │      │                                                        │
+                 │      ▼                                                        │
+                 │  Raft            election · log replication · commit ─────────┼──▶ followers
+                 │      │                                                        │   (same stack)
+                 │      ▼                                                        │
+                 │  Apply loop      committed entries applied in log order       │
+                 │      │                                                        │
+                 │      ▼                                                        │
+                 │  LSM engine      WAL · MemTable · SSTables · Bloom · compaction
+                 └───────────────────────────────────────────────────────────────┘
 ```
 
-## Build
+A write flows through the system like this:
+
+1. The client sends `Put(key, value, clientID, seq)` to the leader.
+2. The leader appends the command to its Raft log, persists it, and replicates it to
+   the followers in parallel.
+3. Once a majority has persisted the entry, it is **committed**.
+4. Every node applies committed entries, in log order, to its local LSM engine.
+5. The leader replies to the client after applying the entry.
+
+### Storage engine
+
+| Component | Purpose |
+|---|---|
+| Write-ahead log | CRC-checked records; recovery truncates torn writes |
+| MemTable | Skiplist of internal keys (`user key ‖ seq ‖ kind`), newest version first |
+| SSTables | Immutable sorted files with data blocks, an index block and a footer |
+| Bloom filters | Skip disk reads for keys that are definitely absent |
+| Leveled compaction | L0 → L1 → L2…, 10× size ratio per level, tombstones dropped at the bottommost level |
+| MANIFEST / CURRENT | Atomic record of which files are live; drives crash recovery |
+| Merging iterators | Snapshot-consistent range scans across MemTables and every level |
+
+### Consensus
+
+| Feature | Notes |
+|---|---|
+| Leader election | Randomized timeouts, election restriction |
+| Log replication | Consistency check plus fast backup (`XTerm` / `XIndex` / `XLen`) |
+| Commitment | Current-term rule (Raft Figure 8) with a no-op entry on election |
+| Persistence | Term and vote file replaced atomically; append-only log segments |
+| Reads | Through the log, and via ReadIndex |
+
+## Project layout
 
 ```
-make build   # binaries in bin/
-make race    # tests with the race detector
+cmd/
+  atlas-server/     node binary (--id, --peers, --data-dir, --listen)
+  atlas-cli/        client and load generator
+internal/
+  storage/          LSM engine; knows nothing about Raft
+  raft/             consensus; entries are opaque []byte
+  kv/               glues Raft and storage into the KV service
+proto/              gRPC service definitions
+test/               linearizability, crash and partition tests
+bench/              benchmarks
+deploy/             scripts to run a local cluster
 ```
+
+`storage` and `raft` are independent packages, so each can be tested on its own.
+
+## Getting started
+
+**Requirements:** Go 1.25+, `protoc` with `protoc-gen-go` and `protoc-gen-go-grpc`.
+
+```bash
+git clone https://github.com/Vishwa173/Atlas.git
+cd Atlas
+
+make build    # binaries in bin/
+make test     # unit tests
+make race     # tests with the race detector
+make lint     # go vet + staticcheck
+make proto    # regenerate gRPC code
+```
+
+Running a local 3-node cluster will be documented here once the server is complete.
+
+## Testing strategy
+
+- **Model-based tests:** random sequences of operations, flushes, compactions and
+  reopens run against both the engine and a plain Go map; the results must match.
+- **Crash tests:** a child process is killed with `SIGKILL` at random points; every
+  synced write must survive and no batch may be half-applied.
+- **Fuzzing:** WAL and SSTable decoders must reject corrupt input without panicking.
+- **Simulated network:** Raft runs over an in-memory transport that drops, delays and
+  reorders messages, partitions nodes, and crashes and restarts them.
+- **Linearizability:** client histories recorded under partitions and crashes are
+  checked with Porcupine.
+
+## Benchmarks
+
+Throughput, p50/p99 latency, leader failover time, Bloom filter benefit, write
+amplification, and log reads vs. ReadIndex will be published here.
+
+## Roadmap
+
+- [ ] Write-ahead log with crash recovery
+- [ ] Skiplist MemTable, internal keys, atomic batches
+- [ ] SSTables, Bloom filters, flush, MANIFEST
+- [ ] Merging iterators and range scans
+- [ ] Leveled compaction
+- [ ] Raft leader election
+- [ ] Raft log replication and commitment
+- [ ] Raft persistence
+- [ ] KV service with client deduplication
+- [ ] gRPC transport and multi-process cluster
+- [ ] Linearizability checking under faults
+- [ ] ReadIndex reads
+- [ ] Benchmarks
+- [ ] Raft snapshots and `InstallSnapshot`
+
+## References
+
+- Diego Ongaro and John Ousterhout, [*In Search of an Understandable Consensus Algorithm*](https://raft.github.io/raft.pdf) (Raft, extended version)
+- Martin Kleppmann, *Designing Data-Intensive Applications*
+- Alex Petrov, *Database Internals*
+- [LevelDB implementation notes](https://github.com/google/leveldb/blob/main/doc/impl.md)
+- [MIT 6.5840 Distributed Systems](https://pdos.csail.mit.edu/6.824/)
