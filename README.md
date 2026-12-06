@@ -128,7 +128,7 @@ amplification, and log reads vs. ReadIndex will be published here.
 
 ## Roadmap
 
-- [ ] Write-ahead log with crash recovery
+- [x] Write-ahead log with crash recovery
 - [ ] Skiplist MemTable, internal keys, atomic batches
 - [ ] SSTables, Bloom filters, flush, MANIFEST
 - [ ] Merging iterators and range scans
