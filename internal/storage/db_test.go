@@ -1,52 +1,13 @@
 package storage
 
 import (
-	"bytes"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 )
-
-func TestOpRoundTrip(t *testing.T) {
-	cases := []struct {
-		kind       byte
-		key, value []byte
-	}{
-		{opPut, []byte("k"), []byte("v")},
-		{opPut, []byte("key"), nil},
-		{opPut, nil, []byte("value with empty key")},
-		{opPut, bytes.Repeat([]byte("k"), 300), bytes.Repeat([]byte("v"), 1000)},
-		{opDelete, []byte("gone"), nil},
-	}
-	for _, c := range cases {
-		kind, key, value, err := decodeOp(encodeOp(c.kind, c.key, c.value))
-		if err != nil {
-			t.Fatalf("decodeOp(%d, %q): %v", c.kind, c.key, err)
-		}
-		if kind != c.kind || !bytes.Equal(key, c.key) || !bytes.Equal(value, c.value) {
-			t.Fatalf("got (%d, %q, %q), want (%d, %q, %q)",
-				kind, key, value, c.kind, c.key, c.value)
-		}
-	}
-}
-
-func TestDecodeOpRejectsMalformed(t *testing.T) {
-	cases := map[string][]byte{
-		"empty":            {},
-		"unknown kind":     {9, 1, 'k'},
-		"missing length":   {opPut},
-		"key past end":     {opPut, 5, 'a', 'b'},
-		"delete has value": {opDelete, 1, 'k', 'v'},
-		"varint overflow":  {opPut, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
-	}
-	for name, payload := range cases {
-		if _, _, _, err := decodeOp(payload); err != errBadOp {
-			t.Errorf("%s: err = %v, want errBadOp", name, err)
-		}
-	}
-}
 
 func openDB(t *testing.T, dir string) *DB {
 	t.Helper()
@@ -163,7 +124,10 @@ func TestDBReopenWithTornTail(t *testing.T) {
 	db.Close()
 
 	// Simulate a crash partway through writing a third record.
-	rec := encodeRecord(recFull, encodeOp(opPut, []byte("c"), []byte("3")))
+	var b Batch
+	b.Put([]byte("c"), []byte("3"))
+	b.setSeq(3)
+	rec := encodeRecord(recFull, b.encoded())
 	f, err := os.OpenFile(filepath.Join(dir, walFileName), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -255,4 +219,230 @@ func TestDBConcurrent(t *testing.T) {
 		}
 	}
 	checkContents(t, db, want)
+}
+
+func TestDBWriteBatch(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	defer db.Close()
+	db.Put([]byte("old"), []byte("x"))
+
+	b := NewBatch()
+	b.Put([]byte("a"), []byte("1"))
+	b.Put([]byte("a"), []byte("2"))
+	b.Put([]byte("tmp"), []byte("t"))
+	b.Delete([]byte("tmp"))
+	b.Delete([]byte("old"))
+	b.Put([]byte("b"), nil)
+	if err := db.Write(b); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	checkContents(t, db, map[string]string{"a": "2", "b": ""}, "tmp", "old")
+	if db.seq != 7 {
+		t.Fatalf("seq = %d, want 7", db.seq)
+	}
+
+	b.Reset()
+	b.Put([]byte("c"), []byte("3"))
+	if err := db.Write(b); err != nil {
+		t.Fatalf("Write after Reset: %v", err)
+	}
+	checkContents(t, db, map[string]string{"a": "2", "c": "3"})
+}
+
+func TestDBWriteEmptyBatch(t *testing.T) {
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	if err := db.Write(NewBatch()); err != nil {
+		t.Fatalf("Write(empty): %v", err)
+	}
+	if db.seq != 0 {
+		t.Fatalf("seq = %d after empty batch, want 0", db.seq)
+	}
+	db.Close()
+	if size := fileSize(t, filepath.Join(dir, walFileName)); size != 0 {
+		t.Fatalf("log size = %d after empty batch, want 0", size)
+	}
+}
+
+func TestDBSeqSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	db.Put([]byte("a"), []byte("1"))
+	b := NewBatch()
+	b.Put([]byte("b"), []byte("2"))
+	b.Delete([]byte("a"))
+	db.Write(b)
+	db.Close()
+
+	db = openDB(t, dir)
+	if db.seq != 3 {
+		t.Fatalf("seq after reopen = %d, want 3", db.seq)
+	}
+	db.Put([]byte("a"), []byte("again"))
+	if db.seq != 4 {
+		t.Fatalf("seq after next write = %d, want 4", db.seq)
+	}
+	crash(t, db)
+
+	db = openDB(t, dir)
+	defer db.Close()
+	if db.seq != 4 {
+		t.Fatalf("seq after crash = %d, want 4", db.seq)
+	}
+	checkContents(t, db, map[string]string{"a": "again", "b": "2"})
+}
+
+func TestDBTornBatchIsAtomic(t *testing.T) {
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	db.Put([]byte("keep"), []byte("1"))
+	db.Close()
+
+	var b Batch
+	b.Put([]byte("x"), []byte("1"))
+	b.Put([]byte("y"), []byte("2"))
+	b.Delete([]byte("keep"))
+	b.setSeq(2)
+	rec := encodeRecord(recFull, b.encoded())
+	f, err := os.OpenFile(filepath.Join(dir, walFileName), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Write(rec[:len(rec)-1])
+	f.Close()
+
+	db = openDB(t, dir)
+	defer db.Close()
+	checkContents(t, db, map[string]string{"keep": "1"}, "x", "y")
+	if db.seq != 1 {
+		t.Fatalf("seq = %d, want 1", db.seq)
+	}
+}
+
+func TestDBRejectsOversizedBatch(t *testing.T) {
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	db.Put([]byte("before"), []byte("1"))
+
+	var b Batch
+	b.Put([]byte("huge"), make([]byte, maxRecordSize))
+	if err := db.Write(&b); err != ErrRecordTooLarge {
+		t.Fatalf("Write(oversized): err = %v, want ErrRecordTooLarge", err)
+	}
+	if err := db.Put([]byte("after"), []byte("2")); err != nil {
+		t.Fatalf("Put after rejected batch: %v", err)
+	}
+	if db.seq != 2 {
+		t.Fatalf("seq = %d, want 2", db.seq)
+	}
+	db.Close()
+
+	db = openDB(t, dir)
+	defer db.Close()
+	checkContents(t, db, map[string]string{"before": "1", "after": "2"}, "huge")
+}
+
+func TestDBRejectsSeqGap(t *testing.T) {
+	dir := t.TempDir()
+	l, err := OpenWAL(filepath.Join(dir, walFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seq := range []uint64{1, 5} {
+		var b Batch
+		b.Put([]byte("k"), []byte("v"))
+		b.setSeq(seq)
+		if err := l.Append(b.encoded(), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.Close()
+
+	if _, err := Open(dir, Options{}); err != errSeqGap {
+		t.Fatalf("Open: err = %v, want errSeqGap", err)
+	}
+}
+
+func TestDBSeqExhausted(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	defer db.Close()
+	db.seq = maxSeq - 1
+
+	b := NewBatch()
+	b.Put([]byte("a"), nil)
+	b.Put([]byte("b"), nil)
+	if err := db.Write(b); err != ErrSeqExhausted {
+		t.Fatalf("Write: err = %v, want ErrSeqExhausted", err)
+	}
+	if err := db.Put([]byte("last"), []byte("v")); err != nil {
+		t.Fatalf("Put of the final sequence number: %v", err)
+	}
+	checkContents(t, db, map[string]string{"last": "v"}, "a", "b")
+}
+
+// TestDBModel applies random puts, deletes and multi-entry batches over a
+// small key space and compares the DB against a map after every phase:
+// while running, after a crash, and after more writes on the recovered DB.
+func TestDBModel(t *testing.T) {
+	const keys = 40
+	r := rand.New(rand.NewPCG(3, 4))
+	dir := t.TempDir()
+	ref := make(map[string]string)
+
+	randomWrites := func(db *DB, n int) {
+		for range n {
+			b := NewBatch()
+			pending := make(map[string]*string)
+			for range 1 + r.IntN(4) {
+				key := fmt.Sprintf("k%02d", r.IntN(keys))
+				if r.IntN(3) == 0 {
+					b.Delete([]byte(key))
+					pending[key] = nil
+				} else {
+					v := fmt.Sprintf("v%d", r.Uint32())
+					b.Put([]byte(key), []byte(v))
+					pending[key] = &v
+				}
+			}
+			if err := db.Write(b); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			for k, v := range pending {
+				if v == nil {
+					delete(ref, k)
+				} else {
+					ref[k] = *v
+				}
+			}
+		}
+	}
+	check := func(db *DB, phase string) {
+		t.Helper()
+		for i := range keys {
+			key := fmt.Sprintf("k%02d", i)
+			got, err := db.Get([]byte(key))
+			want, ok := ref[key]
+			switch {
+			case ok && (err != nil || string(got) != want):
+				t.Fatalf("%s: Get(%q) = (%q, %v), want %q", phase, key, got, err, want)
+			case !ok && err != ErrNotFound:
+				t.Fatalf("%s: Get(%q) = (%q, %v), want ErrNotFound", phase, key, got, err)
+			}
+		}
+	}
+
+	db := openDB(t, dir)
+	randomWrites(db, 2000)
+	check(db, "live")
+	crash(t, db)
+
+	db = openDB(t, dir)
+	check(db, "after crash")
+	randomWrites(db, 2000)
+	check(db, "after more writes")
+	db.Close()
+
+	db = openDB(t, dir)
+	defer db.Close()
+	check(db, "after reopen")
 }

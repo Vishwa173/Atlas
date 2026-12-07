@@ -2,7 +2,6 @@ package storage
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,7 +16,14 @@ var (
 	ErrNotFound = errors.New("storage: key not found")
 	// ErrClosed is returned by operations on a closed DB.
 	ErrClosed = errors.New("storage: db closed")
+	// ErrSeqExhausted is returned by Write when a batch would need sequence
+	// numbers beyond maxSeq.
+	ErrSeqExhausted = errors.New("storage: sequence numbers exhausted")
 )
+
+// errSeqGap reports a logged batch whose sequence numbers do not directly
+// follow those of the previous batch, which indicates a bug or a damaged log.
+var errSeqGap = errors.New("storage: non-contiguous sequence numbers in log")
 
 // Options configures a DB.
 type Options struct {
@@ -27,14 +33,15 @@ type Options struct {
 	SyncWrites bool
 }
 
-// DB is a key-value store whose contents are held in memory and made durable
-// by a write-ahead log. Every write is appended to the log before it is
-// applied, and Open rebuilds the contents by replaying the log. It is safe
-// for concurrent use.
+// DB is a key-value store. Writes are appended to a write-ahead log and then
+// inserted into a MemTable, which serves reads; Open rebuilds the MemTable by
+// replaying the log. Every entry is tagged with a sequence number, assigned
+// in write order. It is safe for concurrent use.
 type DB struct {
 	mu     sync.RWMutex
 	wal    *WAL
-	data   map[string][]byte
+	mem    *MemTable
+	seq    uint64 // sequence number of the most recent entry
 	sync   bool
 	closed bool
 }
@@ -47,13 +54,21 @@ func Open(dir string, opts Options) (*DB, error) {
 	}
 	path := filepath.Join(dir, walFileName)
 
-	data := make(map[string][]byte)
+	mem := NewMemTable()
+	var seq uint64
 	err := ReplayWAL(path, func(payload []byte) error {
-		kind, key, value, err := decodeOp(payload)
+		b, err := decodeBatch(payload)
 		if err != nil {
 			return err
 		}
-		applyOp(data, kind, key, value)
+		if b.Count() == 0 {
+			return nil
+		}
+		if b.seq() != seq+1 {
+			return errSeqGap
+		}
+		applyBatch(mem, b)
+		seq += uint64(b.Count())
 		return nil
 	})
 	if err != nil {
@@ -64,58 +79,63 @@ func Open(dir string, opts Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DB{wal: wal, data: data, sync: opts.SyncWrites}, nil
+	return &DB{wal: wal, mem: mem, seq: seq, sync: opts.SyncWrites}, nil
 }
 
-// Get returns a copy of the value stored for key, or ErrNotFound.
+// Get returns a copy of the latest value stored for key, or ErrNotFound.
 func (db *DB) Get(key []byte) ([]byte, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if db.closed {
 		return nil, ErrClosed
 	}
-	value, ok := db.data[string(key)]
-	if !ok {
+	value, kind, ok := db.mem.Get(key, db.seq)
+	if !ok || kind == kindDelete {
 		return nil, ErrNotFound
 	}
 	return bytes.Clone(value), nil
 }
 
-// Put sets the value for key. The DB keeps its own copy of key and value.
+// Put sets the value for key.
 func (db *DB) Put(key, value []byte) error {
-	return db.write(opPut, key, value)
+	var b Batch
+	b.Put(key, value)
+	return db.Write(&b)
 }
 
 // Delete removes key. Deleting a missing key is not an error.
 func (db *DB) Delete(key []byte) error {
-	return db.write(opDelete, key, nil)
+	var b Batch
+	b.Delete(key)
+	return db.Write(&b)
 }
 
-// write logs an operation and then applies it. The lock is held across both
-// steps so that the log order matches the order in which operations are
-// applied, and replay reproduces the same state.
-func (db *DB) write(kind byte, key, value []byte) error {
+// Write applies every entry of b atomically: after a crash, either all of
+// them are recovered or none are. Entries take effect in the order they were
+// added, so a later entry for the same key overrides an earlier one. Write
+// assigns sequence numbers to b; the batch may be reset and reused once
+// Write returns.
+func (db *DB) Write(b *Batch) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.closed {
 		return ErrClosed
 	}
-	if err := db.wal.Append(encodeOp(kind, key, value), db.sync); err != nil {
+	n := uint64(b.Count())
+	if n == 0 {
+		return nil
+	}
+	if db.seq > maxSeq-n {
+		return ErrSeqExhausted
+	}
+
+	b.setSeq(db.seq + 1)
+	if err := db.wal.Append(b.encoded(), db.sync); err != nil {
 		return err
 	}
-	applyOp(db.data, kind, key, value)
+	applyBatch(db.mem, b)
+	db.seq += n
 	return nil
-}
-
-// applyOp applies an operation to data, copying value. Replay and live
-// writes share it so that both produce the same state.
-func applyOp(data map[string][]byte, kind byte, key, value []byte) {
-	switch kind {
-	case opPut:
-		data[string(key)] = bytes.Clone(value)
-	case opDelete:
-		delete(data, string(key))
-	}
 }
 
 // Close syncs and closes the log. Later operations return ErrClosed.
@@ -126,56 +146,16 @@ func (db *DB) Close() error {
 		return ErrClosed
 	}
 	db.closed = true
-	db.data = nil
+	db.mem = nil
 	return db.wal.Close()
 }
 
-// Operation kinds stored in WAL record payloads.
-const (
-	opPut    byte = 1
-	opDelete byte = 2
-)
-
-// errBadOp reports a WAL payload that passed its checksum but does not decode
-// as an operation, which indicates a bug rather than a torn write.
-var errBadOp = errors.New("storage: malformed operation record")
-
-// An operation payload is laid out as:
-//
-//	+-----------+-------------------+-----+-------------------+
-//	| kind (1B) | key len (uvarint) | key | value (remainder) |
-//	+-----------+-------------------+-----+-------------------+
-//
-// A delete carries no value bytes.
-
-// encodeOp returns the WAL payload for an operation of the given kind.
-func encodeOp(kind byte, key, value []byte) []byte {
-	buf := make([]byte, 0, 1+binary.MaxVarintLen64+len(key)+len(value))
-	buf = append(buf, kind)
-	buf = binary.AppendUvarint(buf, uint64(len(key)))
-	buf = append(buf, key...)
-	buf = append(buf, value...)
-	return buf
-}
-
-// decodeOp parses a payload produced by encodeOp. The returned slices alias
-// payload.
-func decodeOp(payload []byte) (kind byte, key, value []byte, err error) {
-	if len(payload) < 1 {
-		return 0, nil, nil, errBadOp
-	}
-	kind, rest := payload[0], payload[1:]
-	if kind != opPut && kind != opDelete {
-		return 0, nil, nil, errBadOp
-	}
-	n, w := binary.Uvarint(rest)
-	if w <= 0 || n > uint64(len(rest)-w) {
-		return 0, nil, nil, errBadOp
-	}
-	rest = rest[w:]
-	key, value = rest[:n], rest[n:]
-	if kind == opDelete && len(value) != 0 {
-		return 0, nil, nil, errBadOp
-	}
-	return kind, key, value, nil
+// applyBatch inserts every entry of b into mem. Replay and live writes share
+// it so that both produce the same state. b must be well-formed: built with
+// Put and Delete, or returned by decodeBatch.
+func applyBatch(mem *MemTable, b *Batch) {
+	b.forEach(func(seq uint64, kind keyKind, key, value []byte) error {
+		mem.Insert(seq, kind, key, value)
+		return nil
+	})
 }
