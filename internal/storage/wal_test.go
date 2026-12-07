@@ -92,6 +92,26 @@ func TestAppendAfterCloseFails(t *testing.T) {
 	}
 }
 
+func TestAppendRejectsOversizedRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	l, err := OpenWAL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(make([]byte, maxRecordSize+1), false); err != ErrRecordTooLarge {
+		t.Fatalf("Append oversized: err = %v, want ErrRecordTooLarge", err)
+	}
+	if err := l.Append([]byte("after"), false); err != nil {
+		t.Fatalf("Append after rejected record: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := replay(t, path); !slices.Equal(got, []string{"after"}) {
+		t.Fatalf("replayed %q, want [\"after\"]", got)
+	}
+}
+
 func TestReplayRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal.log")
 	want := []string{"a", "", "hello", "world"}

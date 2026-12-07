@@ -31,6 +31,10 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 var errWALClosed = errors.New("storage: wal closed")
 
+// ErrRecordTooLarge is returned by Append for a payload longer than the
+// largest record ReplayWAL accepts.
+var ErrRecordTooLarge = errors.New("storage: record too large")
+
 // WAL is an append-only write-ahead log. It is safe for concurrent use.
 type WAL struct {
 	mu  sync.Mutex
@@ -64,12 +68,16 @@ func OpenWAL(path string) (*WAL, error) {
 //
 // Errors are permanent: after a failed write or fsync the state of the file
 // is unknown, and a retried fsync may report success without persisting data,
-// so every later call returns the same error.
+// so every later call returns the same error. The exception is
+// ErrRecordTooLarge, which is reported before anything is written.
 func (l *WAL) Append(payload []byte, sync bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {
 		return l.err
+	}
+	if len(payload) > maxRecordSize {
+		return ErrRecordTooLarge
 	}
 	if err := l.append(payload, sync); err != nil {
 		l.err = err
