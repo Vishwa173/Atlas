@@ -1,0 +1,269 @@
+package storage
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"io"
+)
+
+// An SSTable file is laid out as:
+//
+//	+--------------+-----+--------------+--------------+-------------+--------+
+//	| data block 0 | ... | data block N | filter block | index block | footer |
+//	+--------------+-----+--------------+--------------+-------------+--------+
+//
+// Every block is stored as its contents followed by a trailer holding the
+// crc32c of the contents (4B, little-endian).
+//
+// Data blocks hold the table's entries, sorted by internal key. The filter
+// block is a Bloom filter over the user keys. The index block has one entry
+// per data block, mapping the block's last internal key to its handle:
+//
+//	+------------------+------------------+
+//	| offset (uvarint) | length (uvarint) |
+//	+------------------+------------------+
+//
+// A handle's length excludes the trailer. The footer is fixed-size so that a
+// reader can find it at the end of the file:
+//
+//	+-------------+-------------+-------------+-------------+-----------+
+//	| filter off  | filter len  | index off   | index len   | magic     |
+//	+-------------+-------------+-------------+-------------+-----------+
+//
+// with each field a uint64, little-endian.
+const (
+	blockTrailerSize = 4
+	footerSize       = 40
+
+	// tableMagic identifies an Atlas SSTable; its little-endian bytes spell
+	// "ATLSST01".
+	tableMagic uint64 = 0x3130_5453_534c_5441
+
+	defaultBlockSize       = 4 << 10
+	defaultBloomBitsPerKey = 10
+)
+
+var (
+	errBadTable      = errors.New("storage: malformed table")
+	errKeyOrder      = errors.New("storage: table keys not in increasing order")
+	errTableFinished = errors.New("storage: table writer finished")
+)
+
+// blockHandle locates a block within a table file.
+type blockHandle struct {
+	offset, length uint64
+}
+
+// appendBlockHandle appends the encoding of h to dst.
+func appendBlockHandle(dst []byte, h blockHandle) []byte {
+	dst = binary.AppendUvarint(dst, h.offset)
+	return binary.AppendUvarint(dst, h.length)
+}
+
+// decodeBlockHandle decodes a handle that occupies all of buf.
+func decodeBlockHandle(buf []byte) (blockHandle, error) {
+	off, n := binary.Uvarint(buf)
+	if n <= 0 {
+		return blockHandle{}, errBadTable
+	}
+	length, m := binary.Uvarint(buf[n:])
+	if m <= 0 || n+m != len(buf) {
+		return blockHandle{}, errBadTable
+	}
+	return blockHandle{offset: off, length: length}, nil
+}
+
+// decodeFooter returns the filter and index handles stored in a footer.
+func decodeFooter(buf []byte) (filter, index blockHandle, err error) {
+	if len(buf) != footerSize || binary.LittleEndian.Uint64(buf[32:]) != tableMagic {
+		return blockHandle{}, blockHandle{}, errBadTable
+	}
+	filter = blockHandle{
+		offset: binary.LittleEndian.Uint64(buf[0:]),
+		length: binary.LittleEndian.Uint64(buf[8:]),
+	}
+	index = blockHandle{
+		offset: binary.LittleEndian.Uint64(buf[16:]),
+		length: binary.LittleEndian.Uint64(buf[24:]),
+	}
+	return filter, index, nil
+}
+
+// tableOptions controls the layout of a table.
+type tableOptions struct {
+	// blockSize is the target size of a data block's contents. A block is
+	// cut once it reaches this size, so blocks may exceed it by one entry.
+	blockSize int
+	// bloomBitsPerKey sets the size of the filter, and so its false-positive
+	// rate: 10 bits per key gives about 1%.
+	bloomBitsPerKey int
+}
+
+// tableMeta describes a finished table, for recording in the manifest.
+type tableMeta struct {
+	smallest, largest []byte // internal keys; nil if the table is empty
+	entries           int
+	size              uint64 // file size in bytes
+}
+
+// tableWriter writes an SSTable from entries added in increasing order of
+// internal key. It does not sync or close the underlying writer.
+type tableWriter struct {
+	w      *bufio.Writer
+	opts   tableOptions
+	offset uint64 // bytes written so far
+
+	data  blockBuilder
+	index blockBuilder
+	bloom bloomBuilder
+
+	smallest []byte
+	lastKey  []byte // last internal key added
+	entries  int
+
+	handle   []byte // scratch buffer for encoding index values
+	err      error  // first write error; fails every later call
+	finished bool
+}
+
+// newTableWriter returns a writer that writes a table to w. Zero options
+// take their defaults.
+func newTableWriter(w io.Writer, opts tableOptions) *tableWriter {
+	if opts.blockSize <= 0 {
+		opts.blockSize = defaultBlockSize
+	}
+	if opts.bloomBitsPerKey <= 0 {
+		opts.bloomBitsPerKey = defaultBloomBitsPerKey
+	}
+	return &tableWriter{w: bufio.NewWriterSize(w, 64<<10), opts: opts}
+}
+
+// Add appends an entry. ikey must be a well-formed internal key greater than
+// every key added before it; otherwise Add returns an error and writes
+// nothing. The writer keeps its own copy of ikey and value.
+func (t *tableWriter) Add(ikey, value []byte) error {
+	if t.finished {
+		return errTableFinished
+	}
+	if t.err != nil {
+		return t.err
+	}
+	userKey, _, _, err := parseInternalKey(ikey)
+	if err != nil {
+		return err
+	}
+	if t.entries > 0 && compareInternal(ikey, t.lastKey) <= 0 {
+		return errKeyOrder
+	}
+
+	// Versions of a key are adjacent, so comparing with the previous entry
+	// adds each user key to the filter once.
+	if t.entries == 0 || !equalUserKey(ikey, t.lastKey) {
+		t.bloom.add(userKey)
+	}
+	if t.entries == 0 {
+		t.smallest = append([]byte(nil), ikey...)
+	}
+	t.lastKey = append(t.lastKey[:0], ikey...)
+	t.entries++
+
+	t.data.add(ikey, value)
+	if t.data.size() >= t.opts.blockSize {
+		return t.flushDataBlock()
+	}
+	return nil
+}
+
+// Finish writes any buffered entries, the filter block, the index block and
+// the footer, and flushes them to the underlying writer. The writer cannot
+// be used afterwards.
+func (t *tableWriter) Finish() (tableMeta, error) {
+	if t.finished {
+		return tableMeta{}, errTableFinished
+	}
+	t.finished = true
+	if t.err != nil {
+		return tableMeta{}, t.err
+	}
+
+	if !t.data.empty() {
+		if err := t.flushDataBlock(); err != nil {
+			return tableMeta{}, err
+		}
+	}
+	filter, err := t.writeBlock(t.bloom.finish(t.opts.bloomBitsPerKey))
+	if err != nil {
+		return tableMeta{}, err
+	}
+	index, err := t.writeBlock(t.index.finish())
+	if err != nil {
+		return tableMeta{}, err
+	}
+
+	var footer [footerSize]byte
+	binary.LittleEndian.PutUint64(footer[0:], filter.offset)
+	binary.LittleEndian.PutUint64(footer[8:], filter.length)
+	binary.LittleEndian.PutUint64(footer[16:], index.offset)
+	binary.LittleEndian.PutUint64(footer[24:], index.length)
+	binary.LittleEndian.PutUint64(footer[32:], tableMagic)
+	if err := t.write(footer[:]); err != nil {
+		return tableMeta{}, err
+	}
+	if err := t.w.Flush(); err != nil {
+		t.err = err
+		return tableMeta{}, err
+	}
+
+	meta := tableMeta{entries: t.entries, size: t.offset}
+	if t.entries > 0 {
+		meta.smallest = t.smallest
+		meta.largest = append([]byte(nil), t.lastKey...)
+	}
+	return meta, nil
+}
+
+// flushDataBlock writes the pending data block and records its last key and
+// handle in the index.
+func (t *tableWriter) flushDataBlock() error {
+	h, err := t.writeBlock(t.data.finish())
+	if err != nil {
+		return err
+	}
+	t.handle = appendBlockHandle(t.handle[:0], h)
+	t.index.add(t.lastKey, t.handle)
+	t.data.reset()
+	return nil
+}
+
+// writeBlock writes contents followed by its checksum trailer and returns
+// the block's handle.
+func (t *tableWriter) writeBlock(contents []byte) (blockHandle, error) {
+	h := blockHandle{offset: t.offset, length: uint64(len(contents))}
+	var trailer [blockTrailerSize]byte
+	binary.LittleEndian.PutUint32(trailer[:], crc32.Checksum(contents, crcTable))
+	if err := t.write(contents); err != nil {
+		return blockHandle{}, err
+	}
+	if err := t.write(trailer[:]); err != nil {
+		return blockHandle{}, err
+	}
+	return h, nil
+}
+
+// write writes p and advances the offset, recording the first error.
+func (t *tableWriter) write(p []byte) error {
+	if _, err := t.w.Write(p); err != nil {
+		t.err = err
+		return err
+	}
+	t.offset += uint64(len(p))
+	return nil
+}
+
+// equalUserKey reports whether internal keys a and b have the same user key.
+// Both must be well-formed.
+func equalUserKey(a, b []byte) bool {
+	return string(a[:len(a)-trailerSize]) == string(b[:len(b)-trailerSize])
+}
