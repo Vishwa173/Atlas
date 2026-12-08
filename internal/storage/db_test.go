@@ -194,7 +194,7 @@ func TestDBConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range perWriter {
-				k := []byte(fmt.Sprintf("w%d-%d", w, i))
+				k := fmt.Appendf(nil, "w%d-%d", w, i)
 				if err := db.Put(k, k); err != nil {
 					t.Errorf("Put: %v", err)
 					return

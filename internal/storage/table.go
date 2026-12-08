@@ -2,10 +2,12 @@ package storage
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
 	"io"
+	"slices"
 )
 
 // An SSTable file is laid out as:
@@ -49,6 +51,7 @@ var (
 	errBadTable      = errors.New("storage: malformed table")
 	errKeyOrder      = errors.New("storage: table keys not in increasing order")
 	errTableFinished = errors.New("storage: table writer finished")
+	errChecksum      = errors.New("storage: block checksum mismatch")
 )
 
 // blockHandle locates a block within a table file.
@@ -260,6 +263,135 @@ func (t *tableWriter) write(p []byte) error {
 	}
 	t.offset += uint64(len(p))
 	return nil
+}
+
+// indexEntry locates one data block of a table.
+type indexEntry struct {
+	lastKey []byte // internal key of the block's last entry
+	handle  blockHandle
+}
+
+// tableReader reads an SSTable. It holds the table's filter and index in
+// memory and reads data blocks on demand. It is immutable once opened, so
+// its methods are safe for concurrent use. It does not close the underlying
+// reader.
+type tableReader struct {
+	r      io.ReaderAt
+	size   uint64 // bytes before the footer, which bound every block
+	filter []byte
+	index  []indexEntry // sorted by lastKey
+}
+
+// openTable reads the footer, filter and index of the table held in r, a
+// file of size bytes.
+func openTable(r io.ReaderAt, size uint64) (*tableReader, error) {
+	if size < footerSize {
+		return nil, errBadTable
+	}
+	var footer [footerSize]byte
+	if n, err := r.ReadAt(footer[:], int64(size-footerSize)); n < footerSize {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	filterH, indexH, err := decodeFooter(footer[:])
+	if err != nil {
+		return nil, err
+	}
+
+	// Every block lies before the footer.
+	body := size - footerSize
+	filter, err := readBlock(r, body, filterH)
+	if err != nil {
+		return nil, err
+	}
+	indexBlock, err := readBlock(r, body, indexH)
+	if err != nil {
+		return nil, err
+	}
+
+	var index []indexEntry
+	it := newBlockIter(indexBlock)
+	for it.next() {
+		h, err := decodeBlockHandle(it.value)
+		if err != nil {
+			return nil, err
+		}
+		if n := len(index); n > 0 && compareInternal(index[n-1].lastKey, it.key) >= 0 {
+			return nil, errBadTable
+		}
+		index = append(index, indexEntry{lastKey: it.key, handle: h})
+	}
+	if it.err != nil {
+		return nil, it.err
+	}
+	return &tableReader{r: r, size: body, filter: filter, index: index}, nil
+}
+
+// get returns the newest version of key whose sequence number is at most seq.
+// ok is false if the table holds no such version, and kind tells a value
+// from a tombstone. The value belongs to the caller.
+func (t *tableReader) get(key []byte, seq uint64) (value []byte, kind keyKind, ok bool, err error) {
+	if !bloomMayContain(t.filter, key) {
+		return nil, 0, false, nil
+	}
+	target := makeInternalKey(key, seq, kindSeek)
+
+	// The first block whose last key is at or after target is the only one
+	// that can hold the entry.
+	i, _ := slices.BinarySearchFunc(t.index, target, func(e indexEntry, target []byte) int {
+		return compareInternal(e.lastKey, target)
+	})
+	if i == len(t.index) {
+		return nil, 0, false, nil
+	}
+	contents, err := readBlock(t.r, t.size, t.index[i].handle)
+	if err != nil {
+		return nil, 0, false, err
+	}
+
+	it := newBlockIter(contents)
+	if !it.seek(target) {
+		if it.err != nil {
+			return nil, 0, false, it.err
+		}
+		// The block's last key is at or after target, so the seek cannot
+		// run off its end unless the block and index disagree.
+		return nil, 0, false, errBadTable
+	}
+	userKey, _, kind, err := parseInternalKey(it.key)
+	if err != nil {
+		return nil, 0, false, errBadTable
+	}
+	if !bytes.Equal(userKey, key) {
+		return nil, 0, false, nil
+	}
+	return it.value, kind, true, nil
+}
+
+// readBlock reads the block at h from r, a table file of size bytes, and
+// returns its contents after verifying the checksum.
+func readBlock(r io.ReaderAt, size uint64, h blockHandle) ([]byte, error) {
+	// Written so that no sum can overflow, since h may come from a corrupt
+	// file.
+	if h.length > size || h.offset > size-h.length ||
+		size-h.offset-h.length < blockTrailerSize {
+		return nil, errBadTable
+	}
+	buf := make([]byte, h.length+blockTrailerSize)
+	if n, err := r.ReadAt(buf, int64(h.offset)); n < len(buf) {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	contents := buf[:h.length]
+	want := binary.LittleEndian.Uint32(buf[h.length:])
+	if crc32.Checksum(contents, crcTable) != want {
+		return nil, errChecksum
+	}
+	return contents, nil
 }
 
 // equalUserKey reports whether internal keys a and b have the same user key.

@@ -72,6 +72,82 @@ func TestBlockBuilderEmptyValueAndSize(t *testing.T) {
 	}
 }
 
+func TestBlockIter(t *testing.T) {
+	var b blockBuilder
+	var keys [][]byte
+	for i := range 50 {
+		k := makeInternalKey(fmt.Appendf(nil, "key%04d", i*2), 1, kindPut)
+		b.add(k, fmt.Appendf(nil, "v%d", i*2))
+		keys = append(keys, k)
+	}
+	contents := b.finish()
+
+	it := newBlockIter(contents)
+	n := 0
+	for it.next() {
+		if !bytes.Equal(it.key, keys[n]) || string(it.value) != fmt.Sprintf("v%d", n*2) {
+			t.Fatalf("entry %d: got (%q, %q)", n, it.key, it.value)
+		}
+		n++
+	}
+	if it.err != nil || n != len(keys) {
+		t.Fatalf("read %d entries, err %v; want %d, nil", n, it.err, len(keys))
+	}
+
+	tests := []struct {
+		target string
+		want   string // "" means no entry
+	}{
+		{"a", "key0000"},
+		{"key0000", "key0000"},
+		{"key0001", "key0002"},
+		{"key0050", "key0050"},
+		{"key0098", "key0098"},
+		{"key0099", ""},
+		{"zzz", ""},
+	}
+	for _, tt := range tests {
+		it := newBlockIter(contents)
+		ok := it.seek(makeInternalKey([]byte(tt.target), 1, kindSeek))
+		if tt.want == "" {
+			if ok {
+				t.Errorf("seek(%q) found %q, want nothing", tt.target, it.key)
+			}
+			continue
+		}
+		if !ok {
+			t.Errorf("seek(%q) found nothing, want %q", tt.target, tt.want)
+			continue
+		}
+		if got, _, _, _ := parseInternalKey(it.key); string(got) != tt.want {
+			t.Errorf("seek(%q) = %q, want %q", tt.target, got, tt.want)
+		}
+	}
+}
+
+func TestBlockIterMalformed(t *testing.T) {
+	var b blockBuilder
+	b.add(makeInternalKey([]byte("k"), 1, kindPut), []byte("value"))
+	good := b.finish()
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"truncated value", good[:len(good)-1]},
+		{"truncated key", good[:3]},
+		{"short key", []byte{2, 'a', 'b', 0}},
+		{"bad length", []byte{0xff}},
+	} {
+		it := newBlockIter(tc.data)
+		for it.next() {
+		}
+		if it.err != errBadTable {
+			t.Errorf("%s: err = %v, want errBadTable", tc.name, it.err)
+		}
+	}
+}
+
 func TestBlockBuilderReset(t *testing.T) {
 	var b blockBuilder
 	b.add([]byte("a"), []byte("1"))

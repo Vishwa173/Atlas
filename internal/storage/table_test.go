@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"math"
+	"slices"
 	"testing"
 )
 
-// readBlock returns the contents of the block at h in file, verifying its
+// rawBlock returns the contents of the block at h in file, verifying its
 // checksum.
-func readBlock(t *testing.T, file []byte, h blockHandle) []byte {
+func rawBlock(t *testing.T, file []byte, h blockHandle) []byte {
 	t.Helper()
 	end := h.offset + h.length + blockTrailerSize
 	if end > uint64(len(file)) {
@@ -47,8 +50,8 @@ func decodeTable(t *testing.T, file []byte) decodedTable {
 	}
 
 	d := decodedTable{
-		filter: readBlock(t, file, filterH),
-		index:  parseBlock(t, readBlock(t, file, indexH)),
+		filter: rawBlock(t, file, filterH),
+		index:  parseBlock(t, rawBlock(t, file, indexH)),
 	}
 	next := uint64(0) // data blocks must be contiguous from offset 0
 	for _, e := range d.index {
@@ -60,7 +63,7 @@ func decodeTable(t *testing.T, file []byte) decodedTable {
 			t.Fatalf("data block at %d, want %d", h.offset, next)
 		}
 		next = h.offset + h.length + blockTrailerSize
-		d.dataBlocks = append(d.dataBlocks, parseBlock(t, readBlock(t, file, h)))
+		d.dataBlocks = append(d.dataBlocks, parseBlock(t, rawBlock(t, file, h)))
 	}
 	if next != filterH.offset {
 		t.Fatalf("filter block at %d, want %d", filterH.offset, next)
@@ -373,4 +376,366 @@ func TestDecodeBlockHandle(t *testing.T) {
 			t.Errorf("decodeBlockHandle(%x) = %v, want errBadTable", bad, err)
 		}
 	}
+}
+
+func TestReadBlock(t *testing.T) {
+	file, _ := writeTable(t, testEntries(500), tableOptions{})
+	size := uint64(len(file))
+	_, indexH, err := decodeFooter(file[len(file)-footerSize:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readBlock(bytes.NewReader(file), size, indexH)
+	if err != nil {
+		t.Fatalf("readBlock: %v", err)
+	}
+	if want := rawBlock(t, file, indexH); !bytes.Equal(got, want) {
+		t.Fatal("readBlock returned different contents than the file holds")
+	}
+
+	// Flipping any byte of the contents or the trailer fails the checksum.
+	for _, off := range []uint64{indexH.offset, indexH.offset + indexH.length + 1} {
+		bad := bytes.Clone(file)
+		bad[off] ^= 0x01
+		if _, err := readBlock(bytes.NewReader(bad), size, indexH); err != errChecksum {
+			t.Errorf("byte %d flipped: err = %v, want errChecksum", off, err)
+		}
+	}
+}
+
+func TestReadBlockBadHandle(t *testing.T) {
+	file, _ := writeTable(t, testEntries(10), tableOptions{})
+	size := uint64(len(file))
+	for _, h := range []blockHandle{
+		{offset: size, length: 0},           // starts at the end
+		{offset: size - 3, length: 0},       // no room for the trailer
+		{offset: 0, length: size},           // trailer past the end
+		{offset: 10, length: size - 13},     // one byte past the end
+		{offset: math.MaxUint64, length: 1}, // offset overflows
+		{offset: 1, length: math.MaxUint64}, // length overflows
+		{offset: math.MaxUint64, length: math.MaxUint64},
+	} {
+		if _, err := readBlock(bytes.NewReader(file), size, h); err != errBadTable {
+			t.Errorf("handle %+v: err = %v, want errBadTable", h, err)
+		}
+	}
+}
+
+func TestReadBlockShortFile(t *testing.T) {
+	file, _ := writeTable(t, testEntries(10), tableOptions{})
+	_, indexH, err := decodeFooter(file[len(file)-footerSize:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The caller claims the full size but the reader holds less, as when the
+	// file was truncated after it was measured.
+	short := bytes.NewReader(file[:indexH.offset+2])
+	if _, err := readBlock(short, uint64(len(file)), indexH); err != io.ErrUnexpectedEOF {
+		t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+// craftTable assembles a table file from raw block contents, for building
+// malformed tables with valid checksums. A non-nil data becomes one data
+// block with handle {0, len(data)}.
+func craftTable(data, filter, index []byte) []byte {
+	var file []byte
+	appendBlock := func(contents []byte) blockHandle {
+		h := blockHandle{offset: uint64(len(file)), length: uint64(len(contents))}
+		file = append(file, contents...)
+		file = binary.LittleEndian.AppendUint32(file, crc32.Checksum(contents, crcTable))
+		return h
+	}
+	if data != nil {
+		appendBlock(data)
+	}
+	fh, ih := appendBlock(filter), appendBlock(index)
+	for _, v := range []uint64{fh.offset, fh.length, ih.offset, ih.length, tableMagic} {
+		file = binary.LittleEndian.AppendUint64(file, v)
+	}
+	return file
+}
+
+func TestOpenTable(t *testing.T) {
+	file, _ := writeTable(t, testEntries(5000), tableOptions{})
+	tr, err := openTable(bytes.NewReader(file), uint64(len(file)))
+	if err != nil {
+		t.Fatalf("openTable: %v", err)
+	}
+
+	d := decodeTable(t, file)
+	if len(tr.index) != len(d.index) {
+		t.Fatalf("index has %d entries, want %d", len(tr.index), len(d.index))
+	}
+	for i, e := range d.index {
+		h, _ := decodeBlockHandle(e.value)
+		if !bytes.Equal(tr.index[i].lastKey, e.key) || tr.index[i].handle != h {
+			t.Fatalf("index entry %d = (%q, %+v), want (%q, %+v)",
+				i, tr.index[i].lastKey, tr.index[i].handle, e.key, h)
+		}
+	}
+	if !bytes.Equal(tr.filter, d.filter) {
+		t.Fatal("filter differs from the file's filter block")
+	}
+	if tr.size != uint64(len(file)-footerSize) {
+		t.Fatalf("size = %d, want %d", tr.size, len(file)-footerSize)
+	}
+}
+
+func TestOpenTableEmpty(t *testing.T) {
+	file, _ := writeTable(t, nil, tableOptions{})
+	tr, err := openTable(bytes.NewReader(file), uint64(len(file)))
+	if err != nil {
+		t.Fatalf("openTable: %v", err)
+	}
+	if len(tr.index) != 0 {
+		t.Fatalf("empty table has %d index entries", len(tr.index))
+	}
+}
+
+func TestOpenTableCorrupt(t *testing.T) {
+	file, _ := writeTable(t, testEntries(500), tableOptions{})
+	filterH, indexH, _ := decodeFooter(file[len(file)-footerSize:])
+	flip := func(off uint64) []byte {
+		bad := bytes.Clone(file)
+		bad[off] ^= 0x01
+		return bad
+	}
+
+	// Point the index handle one byte later, so the block runs into the footer.
+	pastFooter := bytes.Clone(file)
+	binary.LittleEndian.PutUint64(pastFooter[len(file)-footerSize+16:], indexH.offset+1)
+
+	var filter bloomBuilder
+	k1 := makeInternalKey([]byte("a"), 1, kindPut)
+	k2 := makeInternalKey([]byte("b"), 1, kindPut)
+	handle := appendBlockHandle(nil, blockHandle{offset: 0, length: 10})
+	var outOfOrder, badHandle, badEntry blockBuilder
+	outOfOrder.add(k2, handle)
+	outOfOrder.add(k1, handle)
+	badHandle.add(k1, append(bytes.Clone(handle), 0)) // trailing byte
+	badEntry.add([]byte("short"), handle)             // key shorter than a trailer
+
+	for _, tc := range []struct {
+		name string
+		file []byte
+		want error
+	}{
+		{"shorter than footer", file[:footerSize-1], errBadTable},
+		{"bad magic", flip(uint64(len(file) - 1)), errBadTable},
+		{"filter corrupt", flip(filterH.offset), errChecksum},
+		{"index corrupt", flip(indexH.offset), errChecksum},
+		{"index handle past footer", pastFooter, errBadTable},
+		{"index out of order", craftTable(nil, filter.finish(10), outOfOrder.finish()), errBadTable},
+		{"bad block handle", craftTable(nil, filter.finish(10), badHandle.finish()), errBadTable},
+		{"malformed index entry", craftTable(nil, filter.finish(10), badEntry.finish()), errBadTable},
+	} {
+		_, err := openTable(bytes.NewReader(tc.file), uint64(len(tc.file)))
+		if err != tc.want {
+			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestOpenTableShortFile(t *testing.T) {
+	file, _ := writeTable(t, testEntries(10), tableOptions{})
+	short := bytes.NewReader(file[:len(file)-1])
+	if _, err := openTable(short, uint64(len(file))); err != io.ErrUnexpectedEOF {
+		t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func openTestTable(t *testing.T, file []byte) *tableReader {
+	t.Helper()
+	tr, err := openTable(bytes.NewReader(file), uint64(len(file)))
+	if err != nil {
+		t.Fatalf("openTable: %v", err)
+	}
+	return tr
+}
+
+func TestTableGet(t *testing.T) {
+	entries := testEntries(5000)
+	file, _ := writeTable(t, entries, tableOptions{})
+	tr := openTestTable(t, file)
+
+	for _, e := range entries {
+		key, seq, _, _ := parseInternalKey(e.key)
+		value, kind, ok, err := tr.get(key, maxSeq)
+		if err != nil || !ok || kind != kindPut || !bytes.Equal(value, e.value) {
+			t.Fatalf("get(%q) = (%d bytes, %d, %v, %v), want the value", key, len(value), kind, ok, err)
+		}
+		// Reading below the entry's sequence number must not see it.
+		if _, _, ok, err := tr.get(key, seq-1); ok || err != nil {
+			t.Fatalf("get(%q, %d) = (%v, %v), want not found", key, seq-1, ok, err)
+		}
+	}
+
+	for _, key := range []string{"", "a", "key", "key000000x", "key002500x", "key004999x", "key005000", "zzz"} {
+		if _, _, ok, err := tr.get([]byte(key), maxSeq); ok || err != nil {
+			t.Errorf("get(%q) = (%v, %v), want not found", key, ok, err)
+		}
+	}
+}
+
+// TestTableGetVersions checks every read sequence number against a model,
+// with blocks small enough that a key's versions span several of them.
+func TestTableGetVersions(t *testing.T) {
+	type version struct {
+		seq   uint64
+		kind  keyKind
+		value string
+	}
+	model := map[string][]version{} // newest first
+	var entries []kv
+	for _, k := range []string{"a", "b", "c", "d"} {
+		for seq := uint64(30); seq >= 1; seq-- {
+			if (seq+uint64(k[0]))%4 != 0 { // a sparse set of versions
+				continue
+			}
+			v := version{seq: seq, kind: kindPut, value: fmt.Sprintf("%s@%d", k, seq)}
+			if seq%3 == 0 {
+				v = version{seq: seq, kind: kindDelete}
+			}
+			model[k] = append(model[k], v)
+			entries = append(entries, kv{makeInternalKey([]byte(k), seq, v.kind), []byte(v.value)})
+		}
+	}
+	file, _ := writeTable(t, entries, tableOptions{blockSize: 32})
+	tr := openTestTable(t, file)
+	if len(tr.index) < 8 {
+		t.Fatalf("got %d blocks, want versions split across many", len(tr.index))
+	}
+
+	for k, versions := range model {
+		for seq := uint64(0); seq <= 31; seq++ {
+			i := slices.IndexFunc(versions, func(v version) bool { return v.seq <= seq })
+			value, kind, ok, err := tr.get([]byte(k), seq)
+			if err != nil {
+				t.Fatalf("get(%q, %d): %v", k, seq, err)
+			}
+			if i < 0 {
+				if ok {
+					t.Fatalf("get(%q, %d) found an entry, want not found", k, seq)
+				}
+				continue
+			}
+			want := versions[i]
+			if !ok || kind != want.kind || string(value) != want.value {
+				t.Fatalf("get(%q, %d) = (%q, %d, %v), want (%q, %d) from seq %d",
+					k, seq, value, kind, ok, want.value, want.kind, want.seq)
+			}
+		}
+	}
+}
+
+// countingReader counts the reads made through it.
+type countingReader struct {
+	r     io.ReaderAt
+	reads int
+}
+
+func (c *countingReader) ReadAt(p []byte, off int64) (int, error) {
+	c.reads++
+	return c.r.ReadAt(p, off)
+}
+
+func TestTableGetReads(t *testing.T) {
+	entries := testEntries(5000)
+	file, _ := writeTable(t, entries, tableOptions{})
+	cr := &countingReader{r: bytes.NewReader(file)}
+	tr, err := openTable(cr, uint64(len(file)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.reads != 3 {
+		t.Fatalf("openTable made %d reads, want 3 (footer, filter, index)", cr.reads)
+	}
+
+	cr.reads = 0
+	for _, e := range entries[:1000] {
+		key, _, _, _ := parseInternalKey(e.key)
+		if _, _, ok, err := tr.get(key, maxSeq); !ok || err != nil {
+			t.Fatalf("get(%q) = (%v, %v)", key, ok, err)
+		}
+	}
+	if cr.reads != 1000 {
+		t.Fatalf("1000 hits made %d reads, want one each", cr.reads)
+	}
+
+	// Absent keys inside the table's range read a block only on a filter
+	// false positive, about 1% at 10 bits per key.
+	cr.reads = 0
+	const misses = 10000
+	for i := range misses {
+		key := fmt.Appendf(nil, "key%06dx", i%5000)
+		if _, _, ok, err := tr.get(key, maxSeq); ok || err != nil {
+			t.Fatalf("get(%q) = (%v, %v), want not found", key, ok, err)
+		}
+	}
+	if cr.reads > misses*3/100 {
+		t.Fatalf("%d misses made %d reads, want under 3%%", misses, cr.reads)
+	}
+	t.Logf("%d misses made %d block reads (%.2f%%)", misses, cr.reads, 100*float64(cr.reads)/misses)
+}
+
+func TestTableGetCorrupt(t *testing.T) {
+	entries := testEntries(500)
+	file, _ := writeTable(t, entries, tableOptions{})
+	bad := bytes.Clone(file)
+	bad[0] ^= 0x01 // first data block
+	tr := openTestTable(t, bad)
+	key, _, _, _ := parseInternalKey(entries[0].key)
+	if _, _, _, err := tr.get(key, maxSeq); err != errChecksum {
+		t.Fatalf("get from corrupt block = %v, want errChecksum", err)
+	}
+
+	// An index whose last key lies beyond its block's real contents: the
+	// seek runs off the block's end.
+	var filter bloomBuilder
+	filter.add([]byte("b"))
+	var data, index blockBuilder
+	data.add(makeInternalKey([]byte("a"), 1, kindPut), []byte("v"))
+	index.add(makeInternalKey([]byte("c"), 1, kindPut),
+		appendBlockHandle(nil, blockHandle{offset: 0, length: uint64(len(data.finish()))}))
+	tr = openTestTable(t, craftTable(data.finish(), filter.finish(10), index.finish()))
+	if _, _, _, err := tr.get([]byte("b"), maxSeq); err != errBadTable {
+		t.Fatalf("get with mismatched index = %v, want errBadTable", err)
+	}
+}
+
+func BenchmarkTableGet(b *testing.B) {
+	const n = 64 << 10
+	var buf bytes.Buffer
+	w := newTableWriter(&buf, tableOptions{})
+	value := bytes.Repeat([]byte{'v'}, 100)
+	for i := range n {
+		if err := w.Add(makeInternalKey(fmt.Appendf(nil, "key%08d", i), 1, kindPut), value); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := w.Finish(); err != nil {
+		b.Fatal(err)
+	}
+	file := buf.Bytes()
+	tr, err := openTable(bytes.NewReader(file), uint64(len(file)))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			if _, _, ok, _ := tr.get(fmt.Appendf(nil, "key%08d", i%n), maxSeq); !ok {
+				b.Fatal("miss")
+			}
+		}
+	})
+	b.Run("miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			tr.get(fmt.Appendf(nil, "key%08dx", i%n), maxSeq)
+		}
+	})
 }
