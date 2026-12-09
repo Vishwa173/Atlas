@@ -2,9 +2,11 @@ package storage
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -456,8 +458,16 @@ func testDBModel(t *testing.T, opts Options) {
 	dir := t.TempDir()
 	ref := make(map[string]string)
 
+	// Snapshots are taken every so often during writes, each with a copy of
+	// the model as it was at that moment.
+	type snapshot struct {
+		snap *Snapshot
+		ref  map[string]string
+	}
+	var snaps []snapshot
+
 	randomWrites := func(db *DB, n int) {
-		for range n {
+		for i := range n {
 			b := NewBatch()
 			pending := make(map[string]*string)
 			for range 1 + r.IntN(4) {
@@ -481,35 +491,116 @@ func testDBModel(t *testing.T, opts Options) {
 					ref[k] = *v
 				}
 			}
+			if i%250 == 0 {
+				snap, err := db.NewSnapshot()
+				if err != nil {
+					t.Fatalf("NewSnapshot: %v", err)
+				}
+				snaps = append(snaps, snapshot{snap, maps.Clone(ref)})
+			}
 		}
 	}
 	check := func(db *DB, phase string) {
 		t.Helper()
-		for i := range keys {
-			key := fmt.Sprintf("k%02d", i)
-			got, err := db.Get([]byte(key))
-			want, ok := ref[key]
-			switch {
-			case ok && (err != nil || string(got) != want):
-				t.Fatalf("%s: Get(%q) = (%q, %v), want %q", phase, key, got, err, want)
-			case !ok && err != ErrNotFound:
-				t.Fatalf("%s: Get(%q) = (%q, %v), want ErrNotFound", phase, key, got, err)
-			}
+		checkView(t, r, phase, keys, db.Get, db.NewIterator, ref)
+		for i, s := range snaps {
+			checkView(t, r, fmt.Sprintf("%s, snapshot %d", phase, i), keys, s.snap.Get, s.snap.NewIterator, s.ref)
 		}
+	}
+	releaseSnapshots := func() {
+		for _, s := range snaps {
+			s.snap.Release()
+		}
+		snaps = nil
 	}
 
 	db := openDBWith(t, dir, opts)
 	randomWrites(db, 2000)
 	check(db, "live")
+	releaseSnapshots()
 	crash(t, db)
 
 	db = openDBWith(t, dir, opts)
 	check(db, "after crash")
 	randomWrites(db, 2000)
 	check(db, "after more writes")
+	releaseSnapshots()
 	db.Close()
 
 	db = openDBWith(t, dir, opts)
 	defer db.Close()
 	check(db, "after reopen")
+}
+
+// checkView checks a view of the DB, either the live DB or a snapshot,
+// against ref: Get on every key, a full scan, scans over random ranges and
+// random seeks.
+func checkView(t *testing.T, r *rand.Rand, phase string, keys int,
+	get func([]byte) ([]byte, error), newIter func(Range) (*Iterator, error), ref map[string]string) {
+	t.Helper()
+	for i := range keys {
+		key := fmt.Sprintf("k%02d", i)
+		got, err := get([]byte(key))
+		want, ok := ref[key]
+		switch {
+		case ok && (err != nil || string(got) != want):
+			t.Fatalf("%s: Get(%q) = (%q, %v), want %q", phase, key, got, err, want)
+		case !ok && err != ErrNotFound:
+			t.Fatalf("%s: Get(%q) = (%q, %v), want ErrNotFound", phase, key, got, err)
+		}
+	}
+
+	// A bound is nil or a key that may or may not exist, sometimes falling
+	// between two keys.
+	bound := func() []byte {
+		switch r.IntN(4) {
+		case 0:
+			return nil
+		case 1:
+			return fmt.Appendf(nil, "k%02d~", r.IntN(keys))
+		}
+		return fmt.Appendf(nil, "k%02d", r.IntN(keys+1))
+	}
+	ranges := []Range{{}}
+	for range 10 {
+		ranges = append(ranges, Range{Start: bound(), End: bound()})
+	}
+	for _, rg := range ranges {
+		var want []string
+		for _, k := range slices.Sorted(maps.Keys(ref)) {
+			if (rg.Start == nil || k >= string(rg.Start)) && (rg.End == nil || k < string(rg.End)) {
+				want = append(want, k+"="+ref[k])
+			}
+		}
+		got := scan(t, newIter, rg)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: scan [%q, %q) = %q, want %q", phase, rg.Start, rg.End, got, want)
+		}
+
+		// Seek lands on the first key in the range at or after the target.
+		it, err := newIter(rg)
+		if err != nil {
+			t.Fatalf("%s: NewIterator: %v", phase, err)
+		}
+		for range 5 {
+			target := bound()
+			if target == nil {
+				target = []byte{}
+			}
+			var wantKey string
+			for _, e := range want {
+				if k, _, _ := strings.Cut(e, "="); k >= string(target) {
+					wantKey = k
+					break
+				}
+			}
+			ok := it.Seek(target)
+			if got := string(it.Key()); ok != (wantKey != "") || ok && got != wantKey {
+				t.Fatalf("%s: range [%q, %q): Seek(%q) = %v at %q, want %q", phase, rg.Start, rg.End, target, ok, got, wantKey)
+			}
+		}
+		if err := it.Close(); err != nil {
+			t.Fatalf("%s: iterator: %v", phase, err)
+		}
+	}
 }

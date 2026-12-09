@@ -93,6 +93,14 @@ func (v *Version) snapshotEdit() *versionEdit {
 	return e
 }
 
+// overlaps reports whether the file's key range intersects r.
+func (f *fileMeta) overlaps(r Range) bool {
+	smallest := f.smallest[:len(f.smallest)-trailerSize]
+	largest := f.largest[:len(f.largest)-trailerSize]
+	return (r.Start == nil || bytes.Compare(largest, r.Start) >= 0) &&
+		(r.End == nil || bytes.Compare(smallest, r.End) < 0)
+}
+
 // mayContain reports whether key lies within the file's key range.
 func (f *fileMeta) mayContain(key []byte) bool {
 	smallest := f.smallest[:len(f.smallest)-trailerSize]

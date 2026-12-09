@@ -125,6 +125,46 @@ func (m *MemTable) forEach(fn func(ikey, value []byte) error) error {
 	return nil
 }
 
+// memIter is an internalIterator over a MemTable. It sees entries inserted
+// after it was created. Nodes are never removed and their keys and values
+// never change, so only following a next pointer needs the lock.
+type memIter struct {
+	m *MemTable
+	n *node // current node, or nil
+}
+
+func (m *MemTable) newIter() *memIter {
+	return &memIter{m: m}
+}
+
+func (it *memIter) first() bool {
+	it.m.mu.RLock()
+	it.n = it.m.head.next[0]
+	it.m.mu.RUnlock()
+	return it.n != nil
+}
+
+func (it *memIter) seek(ikey []byte) bool {
+	it.m.mu.RLock()
+	it.n = it.m.findGreaterOrEqual(ikey, nil)
+	it.m.mu.RUnlock()
+	return it.n != nil
+}
+
+func (it *memIter) next() bool {
+	if it.n == nil {
+		return false
+	}
+	it.m.mu.RLock()
+	it.n = it.n.next[0]
+	it.m.mu.RUnlock()
+	return it.n != nil
+}
+
+func (it *memIter) key() []byte   { return it.n.ikey }
+func (it *memIter) value() []byte { return it.n.value }
+func (it *memIter) err() error    { return nil }
+
 // findGreaterOrEqual returns the first node whose key is at or after ikey, or
 // nil if there is none. If prev is not nil, prev[i] is set to the last node
 // before ikey on level i, for each level in use. The caller must hold m.mu.

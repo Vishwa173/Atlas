@@ -370,6 +370,93 @@ func (t *tableReader) get(key []byte, seq uint64) (value []byte, kind keyKind, o
 	return it.value, kind, true, nil
 }
 
+// tableIter is an internalIterator over a table. It reads one data block at
+// a time, on demand, and moves to the following block when one runs out.
+type tableIter struct {
+	t     *tableReader
+	i     int       // position in t.index of the loaded block
+	block blockIter // entries of block i
+	e     error
+}
+
+func (t *tableReader) newIter() *tableIter {
+	return &tableIter{t: t, i: len(t.index)}
+}
+
+func (it *tableIter) first() bool {
+	if it.e != nil || !it.loadBlock(0) {
+		return false
+	}
+	return it.advance()
+}
+
+func (it *tableIter) seek(ikey []byte) bool {
+	if it.e != nil {
+		return false
+	}
+	// The first block whose last key is at or after ikey holds the target.
+	i, _ := slices.BinarySearchFunc(it.t.index, ikey, func(e indexEntry, ikey []byte) int {
+		return compareInternal(e.lastKey, ikey)
+	})
+	if !it.loadBlock(i) {
+		return false
+	}
+	if it.block.seek(ikey) {
+		return true
+	}
+	if it.e = it.block.err; it.e == nil {
+		// The block's last key is at or after ikey, so the seek cannot run
+		// off its end unless the block and index disagree.
+		it.e = errBadTable
+	}
+	return false
+}
+
+func (it *tableIter) next() bool {
+	if it.e != nil {
+		return false
+	}
+	return it.advance()
+}
+
+func (it *tableIter) key() []byte   { return it.block.key }
+func (it *tableIter) value() []byte { return it.block.value }
+func (it *tableIter) err() error    { return it.e }
+
+// advance moves to the next entry, loading following blocks as needed.
+func (it *tableIter) advance() bool {
+	for {
+		if it.block.next() {
+			return true
+		}
+		if it.block.err != nil {
+			it.e = it.block.err
+			return false
+		}
+		if !it.loadBlock(it.i + 1) {
+			return false
+		}
+	}
+}
+
+// loadBlock reads block i and positions the block iterator before its first
+// entry. It returns false past the last block or on a read error.
+func (it *tableIter) loadBlock(i int) bool {
+	it.block = blockIter{}
+	if i >= len(it.t.index) {
+		it.i = len(it.t.index)
+		return false
+	}
+	contents, err := readBlock(it.t.r, it.t.size, it.t.index[i].handle)
+	if err != nil {
+		it.e = err
+		return false
+	}
+	it.i = i
+	it.block = newBlockIter(contents)
+	return true
+}
+
 // readBlock reads the block at h from r, a table file of size bytes, and
 // returns its contents after verifying the checksum.
 func readBlock(r io.ReaderAt, size uint64, h blockHandle) ([]byte, error) {

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"container/list"
 	"errors"
 	"fmt"
 	"os"
@@ -69,6 +70,9 @@ type DB struct {
 	manifest    *WAL
 	nextFileNum uint64
 	seq         uint64 // sequence number of the most recent entry
+
+	// snapshots holds the live *Snapshot values, oldest first.
+	snapshots list.List
 
 	bgErr  error // first background flush error; fails every later write
 	closed bool
@@ -286,23 +290,28 @@ func (db *DB) removeObsoleteFiles(manifestNum uint64) {
 	}
 }
 
-// Get returns a copy of the latest value stored for key, or ErrNotFound. It
-// searches the MemTable, then the MemTable being flushed, then the tables
-// from newest to oldest, and stops at the first entry for key, which may be
-// a tombstone.
+// Get returns a copy of the latest value stored for key, or ErrNotFound.
 func (db *DB) Get(key []byte) ([]byte, error) {
+	return db.get(key, nil)
+}
+
+// get returns a copy of the value for key as of snap, or now if snap is nil.
+// It searches the MemTable, then the MemTable being flushed, then the tables
+// from newest to oldest, and stops at the first visible entry for key, which
+// may be a tombstone.
+func (db *DB) get(key []byte, snap *Snapshot) ([]byte, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	if db.closed {
-		return nil, ErrClosed
+	seq, err := db.readSeq(snap)
+	if err != nil {
+		return nil, err
 	}
-	value, kind, ok := db.mem.Get(key, db.seq)
+	value, kind, ok := db.mem.Get(key, seq)
 	if !ok && db.imm != nil {
-		value, kind, ok = db.imm.Get(key, db.seq)
+		value, kind, ok = db.imm.Get(key, seq)
 	}
 	if !ok {
-		var err error
-		if value, kind, ok, err = db.getFromTables(key, db.seq); err != nil {
+		if value, kind, ok, err = db.getFromTables(key, seq); err != nil {
 			return nil, err
 		}
 	}
