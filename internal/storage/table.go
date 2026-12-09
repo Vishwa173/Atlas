@@ -370,6 +370,12 @@ func (t *tableReader) get(key []byte, seq uint64) (value []byte, kind keyKind, o
 	return it.value, kind, true, nil
 }
 
+// estimatedSize returns the size the table would have if finished now,
+// without the filter, index and footer.
+func (t *tableWriter) estimatedSize() uint64 {
+	return t.offset + uint64(t.data.size())
+}
+
 // tableIter is an internalIterator over a table. It reads one data block at
 // a time, on demand, and moves to the following block when one runs out.
 type tableIter struct {

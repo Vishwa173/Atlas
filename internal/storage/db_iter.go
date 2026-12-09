@@ -77,8 +77,9 @@ func (db *DB) readSeq(snap *Snapshot) (uint64, error) {
 
 // Iterator walks the live keys of a DB in increasing order, as of the moment
 // it was created, showing the newest value of each key and skipping deleted
-// keys. It is not safe for concurrent use. An iterator must be closed, and
-// must not be used after the DB is closed.
+// keys. It is not safe for concurrent use. An iterator keeps the tables it
+// reads open, even after the DB is closed or compaction replaces them, so it
+// must be closed.
 //
 //	it, err := db.NewIterator(Range{})
 //	...
@@ -87,6 +88,8 @@ func (db *DB) readSeq(snap *Snapshot) (uint64, error) {
 //	}
 //	err = it.Close()
 type Iterator struct {
+	db         *DB
+	tables     []*tableFile // referenced until Close
 	merge      *mergingIter
 	seq        uint64 // entries with larger sequence numbers are invisible
 	r          Range
@@ -114,15 +117,19 @@ func (db *DB) newIterator(r Range, snap *Snapshot) (*Iterator, error) {
 	if db.imm != nil {
 		iters = append(iters, db.imm.newIter())
 	}
+	var tables []*tableFile
 	for _, files := range db.version.levels {
 		for _, f := range files {
 			if f.overlaps(r) {
-				iters = append(iters, db.tables[f.num].r.newIter())
+				t := db.tables[f.num]
+				t.refs++
+				tables = append(tables, t)
+				iters = append(iters, t.r.newIter())
 			}
 		}
 	}
 	r.Start, r.End = bytes.Clone(r.Start), bytes.Clone(r.End)
-	return &Iterator{merge: newMergingIter(iters...), seq: seq, r: r}, nil
+	return &Iterator{db: db, tables: tables, merge: newMergingIter(iters...), seq: seq, r: r}, nil
 }
 
 // First moves to the first key in the range. It returns false if there is
@@ -168,8 +175,19 @@ func (it *Iterator) Value() []byte { return it.value }
 // Err returns the error that stopped the iterator, if any.
 func (it *Iterator) Err() error { return it.e }
 
-// Close releases the iterator and returns its error, if any.
+// Close releases the iterator's tables and returns its error, if any.
+// Closing an iterator twice has no effect.
 func (it *Iterator) Close() error {
+	if it.tables != nil {
+		it.db.mu.Lock()
+		for _, t := range it.tables {
+			if err := it.db.unrefTable(t); err != nil && it.e == nil {
+				it.e = err
+			}
+		}
+		it.db.mu.Unlock()
+		it.tables = nil
+	}
 	it.merge, it.valid = nil, false
 	return it.e
 }

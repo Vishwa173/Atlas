@@ -46,17 +46,17 @@ func checkContents(t *testing.T, db *DB, want map[string]string, gone ...string)
 }
 
 // crash abandons db without closing it, as a process crash would: nothing
-// more is flushed or synced. It first waits for a running flush, so that the
-// abandoned DB no longer touches the directory, then releases the directory
-// lock as the operating system does when a process dies. The remaining file
-// descriptors are released at the end of the test.
+// more is flushed or synced. It first waits for a running flush and
+// compaction, so that the abandoned DB no longer touches the directory, then
+// releases the directory lock as the operating system does when a process
+// dies. The remaining file descriptors are released at the end of the test.
 func crash(t *testing.T, db *DB) {
 	t.Helper()
 	db.mu.Lock()
-	for db.imm != nil && db.bgErr == nil {
+	db.closed = true
+	for db.imm != nil && db.bgErr == nil || db.compacting {
 		db.cond.Wait()
 	}
-	db.closed = true
 	db.mu.Unlock()
 	if err := db.lock.Close(); err != nil {
 		t.Fatal(err)

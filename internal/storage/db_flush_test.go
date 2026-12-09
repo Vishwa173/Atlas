@@ -32,6 +32,12 @@ func forceFlush(t *testing.T, db *DB) {
 	}
 }
 
+func flushCount(db *DB) int {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.stats.flushes
+}
+
 func level0(db *DB) []uint64 {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -62,8 +68,8 @@ func TestDBFlushAndReopen(t *testing.T) {
 				delete(want, k)
 				gone = append(gone, k)
 			}
-			if n := len(level0(db)); n < 5 {
-				t.Fatalf("%d tables after writing ~150 KiB with a 4 KiB MemTable, want at least 5", n)
+			if n := flushCount(db); n < 5 {
+				t.Fatalf("%d flushes after writing ~150 KiB with a 4 KiB MemTable, want at least 5", n)
 			}
 			checkContents(t, db, want, gone...)
 
@@ -314,8 +320,8 @@ func TestDBConcurrentWithFlushes(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if n := len(level0(db)); n < 10 {
-		t.Fatalf("%d tables, want at least 10", n)
+	if n := flushCount(db); n < 10 {
+		t.Fatalf("%d flushes, want at least 10", n)
 	}
 	db.Close()
 

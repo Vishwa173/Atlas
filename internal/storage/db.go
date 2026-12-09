@@ -37,6 +37,9 @@ type Options struct {
 	// MemTableSize is the approximate size in bytes at which the MemTable
 	// is flushed to a table. Zero means 4 MiB.
 	MemTableSize int
+	// TargetFileSize is the approximate size in bytes of the tables that
+	// compaction writes. Zero means 2 MiB.
+	TargetFileSize int
 }
 
 // DB is a key-value store built as a log-structured merge tree. Writes are
@@ -47,13 +50,14 @@ type Options struct {
 // is tagged with a sequence number, assigned in write order. A DB is safe for
 // concurrent use, and holds a lock on its directory while open.
 type DB struct {
-	dir          string
-	lock         *os.File
-	sync         bool
-	memTableSize int
+	dir            string
+	lock           *os.File
+	sync           bool
+	memTableSize   int
+	targetFileSize uint64
 
 	mu   sync.RWMutex
-	cond *sync.Cond // signalled when a flush finishes; uses mu
+	cond *sync.Cond // signalled when a flush or compaction finishes; uses mu
 
 	wal    *WAL
 	logNum uint64 // number of wal
@@ -74,14 +78,32 @@ type DB struct {
 	// snapshots holds the live *Snapshot values, oldest first.
 	snapshots list.List
 
-	bgErr  error // first background flush error; fails every later write
-	closed bool
+	compacting bool  // a compaction is running
+	bgErr      error // first background error; fails every later write
+	closed     bool
+	stats      dbStats
+}
+
+// dbStats counts the background work a DB has done since it was opened.
+type dbStats struct {
+	flushes, compactions int
+	// flushBytes and compactionBytes count the table bytes each wrote.
+	flushBytes, compactionBytes uint64
 }
 
 // tableFile is an open table.
+//
+// A table is reference counted, so that a file is closed only once nothing
+// reads it. The DB holds one reference to each live table, and every
+// iterator holds one to each table it reads. A table that compaction has
+// replaced is marked obsolete, and its file is deleted with the last
+// reference. refs and obsolete are guarded by db.mu.
 type tableFile struct {
-	f *os.File
-	r *tableReader
+	path     string
+	f        *os.File
+	r        *tableReader
+	refs     int
+	obsolete bool
 }
 
 // Open opens the database in dir, creating the directory and an empty
@@ -107,11 +129,18 @@ func Open(dir string, opts Options) (*DB, error) {
 	if db.memTableSize <= 0 {
 		db.memTableSize = defaultMemTableSize
 	}
+	db.targetFileSize = defaultTargetFileSize
+	if opts.TargetFileSize > 0 {
+		db.targetFileSize = uint64(opts.TargetFileSize)
+	}
 	db.cond = sync.NewCond(&db.mu)
 	if err := db.recover(); err != nil {
 		db.closeFiles()
 		return nil, err
 	}
+	db.mu.Lock()
+	db.maybeScheduleCompaction()
+	db.mu.Unlock()
 	return db, nil
 }
 
@@ -388,8 +417,9 @@ func (db *DB) Write(b *Batch) error {
 }
 
 // makeRoomForWrite ensures the MemTable has room for a write, switching to a
-// new MemTable and log if it is full. The caller must hold db.mu, which is
-// released while waiting for a flush.
+// new MemTable and log if it is full. If level 0 holds l0StopWritesTrigger
+// tables, it first waits for compaction to reduce them. The caller must hold
+// db.mu, which is released while waiting.
 func (db *DB) makeRoomForWrite() error {
 	for {
 		switch {
@@ -400,6 +430,9 @@ func (db *DB) makeRoomForWrite() error {
 		case db.mem.ApproximateSize() < db.memTableSize:
 			return nil
 		case db.imm != nil:
+			db.cond.Wait()
+		case len(db.version.levels[0]) >= l0StopWritesTrigger:
+			db.maybeScheduleCompaction()
 			db.cond.Wait()
 		default:
 			return db.rotateMemTable()
@@ -459,7 +492,10 @@ func (db *DB) flushImm() {
 		return
 	}
 	db.imm = nil
+	db.stats.flushes++
+	db.stats.flushBytes += meta.size
 	os.Remove(logFileName(db.dir, db.immLogNum))
+	db.maybeScheduleCompaction()
 }
 
 // commitFlush appends the edit that adds the flushed table and installs the
@@ -482,7 +518,7 @@ func (db *DB) commitFlush(meta fileMeta, t *tableFile) error {
 	return nil
 }
 
-// Close waits for a running flush, then closes the log, the MANIFEST and the
+// Close waits for a running flush and compaction, then closes the log, the MANIFEST and the
 // tables, and releases the directory lock. Entries still in the MemTable are
 // recovered from the log by the next Open. Later operations return
 // ErrClosed.
@@ -493,7 +529,7 @@ func (db *DB) Close() error {
 		return ErrClosed
 	}
 	db.closed = true
-	for db.imm != nil && db.bgErr == nil {
+	for db.imm != nil && db.bgErr == nil || db.compacting {
 		db.cond.Wait()
 	}
 	db.cond.Broadcast()
@@ -513,7 +549,7 @@ func (db *DB) closeFiles() error {
 		errs = append(errs, db.manifest.Close())
 	}
 	for _, t := range db.tables {
-		errs = append(errs, t.f.Close())
+		errs = append(errs, db.unrefTable(t))
 	}
 	errs = append(errs, db.lock.Close())
 	for _, err := range errs {
@@ -524,39 +560,68 @@ func (db *DB) closeFiles() error {
 	return nil
 }
 
-// writeMemTable writes the contents of mem to a new table numbered num, syncs it
-// and its directory entry, and returns its metadata. mem must not be empty.
-// On failure the partial file is removed.
-func writeMemTable(dir string, num uint64, mem *MemTable) (meta fileMeta, err error) {
-	path := tableFileName(dir, num)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+// writeMemTable writes every entry of mem to a new table numbered num and
+// syncs it and its directory.
+func writeMemTable(dir string, num uint64, mem *MemTable) (fileMeta, error) {
+	out, err := createTable(dir, num)
 	if err != nil {
 		return fileMeta{}, err
 	}
-	defer func() {
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			os.Remove(path)
-		}
-	}()
-
-	w := newTableWriter(f, tableOptions{})
-	if err := mem.forEach(w.Add); err != nil {
+	if err := mem.forEach(out.w.Add); err != nil {
+		out.abandon()
 		return fileMeta{}, err
 	}
-	tm, err := w.Finish()
+	meta, err := out.finish()
 	if err != nil {
-		return fileMeta{}, err
-	}
-	if err := f.Sync(); err != nil {
 		return fileMeta{}, err
 	}
 	if err := syncDir(dir); err != nil {
+		os.Remove(out.path)
 		return fileMeta{}, err
 	}
-	return fileMeta{num: num, size: tm.size, smallest: tm.smallest, largest: tm.largest}, nil
+	return meta, nil
+}
+
+// tableOutput is a table file being written.
+type tableOutput struct {
+	num  uint64
+	path string
+	f    *os.File
+	w    *tableWriter
+}
+
+// createTable creates the file for a new table numbered num. It fails if the
+// file exists.
+func createTable(dir string, num uint64) (*tableOutput, error) {
+	path := tableFileName(dir, num)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return &tableOutput{num: num, path: path, f: f, w: newTableWriter(f, tableOptions{})}, nil
+}
+
+// finish completes the table, syncs and closes its file, and returns its
+// metadata. On failure the file is removed. The caller syncs the directory.
+func (o *tableOutput) finish() (fileMeta, error) {
+	tm, err := o.w.Finish()
+	if err == nil {
+		err = o.f.Sync()
+	}
+	if cerr := o.f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(o.path)
+		return fileMeta{}, err
+	}
+	return fileMeta{num: o.num, size: tm.size, smallest: tm.smallest, largest: tm.largest}, nil
+}
+
+// abandon closes and removes an unfinished table.
+func (o *tableOutput) abandon() {
+	o.f.Close()
+	os.Remove(o.path)
 }
 
 // openTableFile opens the table described by meta.
@@ -570,7 +635,20 @@ func openTableFile(dir string, meta *fileMeta) (*tableFile, error) {
 		f.Close()
 		return nil, err
 	}
-	return &tableFile{f: f, r: r}, nil
+	return &tableFile{path: f.Name(), f: f, r: r, refs: 1}, nil
+}
+
+// unrefTable drops a reference to t. The last one closes the file, and
+// deletes it if the table is obsolete. The caller must hold db.mu.
+func (db *DB) unrefTable(t *tableFile) error {
+	if t.refs--; t.refs > 0 {
+		return nil
+	}
+	err := t.f.Close()
+	if t.obsolete {
+		os.Remove(t.path)
+	}
+	return err
 }
 
 // applyBatch inserts every entry of b into mem. Replay and live writes share

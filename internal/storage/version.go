@@ -93,19 +93,25 @@ func (v *Version) snapshotEdit() *versionEdit {
 	return e
 }
 
+// smallestUserKey returns the user key of the table's smallest entry.
+func (f *fileMeta) smallestUserKey() []byte {
+	return f.smallest[:len(f.smallest)-trailerSize]
+}
+
+// largestUserKey returns the user key of the table's largest entry.
+func (f *fileMeta) largestUserKey() []byte {
+	return f.largest[:len(f.largest)-trailerSize]
+}
+
 // overlaps reports whether the file's key range intersects r.
 func (f *fileMeta) overlaps(r Range) bool {
-	smallest := f.smallest[:len(f.smallest)-trailerSize]
-	largest := f.largest[:len(f.largest)-trailerSize]
-	return (r.Start == nil || bytes.Compare(largest, r.Start) >= 0) &&
-		(r.End == nil || bytes.Compare(smallest, r.End) < 0)
+	return (r.Start == nil || bytes.Compare(f.largestUserKey(), r.Start) >= 0) &&
+		(r.End == nil || bytes.Compare(f.smallestUserKey(), r.End) < 0)
 }
 
 // mayContain reports whether key lies within the file's key range.
 func (f *fileMeta) mayContain(key []byte) bool {
-	smallest := f.smallest[:len(f.smallest)-trailerSize]
-	largest := f.largest[:len(f.largest)-trailerSize]
-	return bytes.Compare(key, smallest) >= 0 && bytes.Compare(key, largest) <= 0
+	return bytes.Compare(key, f.smallestUserKey()) >= 0 && bytes.Compare(key, f.largestUserKey()) <= 0
 }
 
 // manifestState is the database state recorded in a MANIFEST.

@@ -392,3 +392,89 @@ func TestDBIteratorConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDBIteratorOutlivesClose(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	mustPut(t, db, "a", "1", "b", "1")
+	forceFlush(t, db)
+	mustPut(t, db, "c", "1")
+
+	it, err := db.NewIterator(Range{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tables := slices.Clone(it.tables)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for ok := it.First(); ok; ok = it.Next() {
+		got = append(got, string(it.Key()))
+	}
+	if err := it.Close(); err != nil {
+		t.Fatalf("iterator after DB.Close: %v", err)
+	}
+	checkScan(t, got, "a", "b", "c")
+	for _, tf := range tables {
+		if _, err := tf.f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("table %s still open after the last reference was dropped", tf.path)
+		}
+	}
+	if err := it.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// TestDBObsoleteTableKeptForReaders replaces a table the way compaction
+// does: its file must survive until the last iterator reading it is closed.
+func TestDBObsoleteTableKeptForReaders(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	defer db.Close()
+	mustPut(t, db, "a", "1")
+	forceFlush(t, db)
+	num := level0(db)[0]
+
+	it1, err := db.NewIterator(Range{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	it2, err := db.NewIterator(Range{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := db.tables[num]
+	if tf.refs != 3 {
+		t.Fatalf("refs = %d with two iterators open, want 3", tf.refs)
+	}
+
+	db.mu.Lock()
+	e := &versionEdit{}
+	e.deleteFile(0, num)
+	v, err := db.version.apply(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.version = v
+	delete(db.tables, num)
+	tf.obsolete = true
+	if err := db.unrefTable(tf); err != nil {
+		t.Fatal(err)
+	}
+	db.mu.Unlock()
+
+	if !it1.First() || string(it1.Key()) != "a" {
+		t.Fatalf("iterator over an obsolete table: First at %q, err %v", it1.Key(), it1.Err())
+	}
+	if err := it1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tf.path); err != nil {
+		t.Fatalf("obsolete table deleted while an iterator still reads it: %v", err)
+	}
+	if err := it2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tf.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("obsolete table still on disk after its last reader closed: %v", err)
+	}
+}
