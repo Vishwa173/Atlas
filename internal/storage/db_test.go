@@ -4,14 +4,19 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 )
 
 func openDB(t *testing.T, dir string) *DB {
 	t.Helper()
-	db, err := Open(dir, Options{})
+	return openDBWith(t, dir, Options{})
+}
+
+func openDBWith(t *testing.T, dir string, opts Options) *DB {
+	t.Helper()
+	db, err := Open(dir, opts)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -38,10 +43,58 @@ func checkContents(t *testing.T, db *DB, want map[string]string, gone ...string)
 	}
 }
 
-// crash abandons db without closing it, as a process crash would. The file
-// descriptor is released at the end of the test without flushing or syncing.
+// crash abandons db without closing it, as a process crash would: nothing
+// more is flushed or synced. It first waits for a running flush, so that the
+// abandoned DB no longer touches the directory, then releases the directory
+// lock as the operating system does when a process dies. The remaining file
+// descriptors are released at the end of the test.
 func crash(t *testing.T, db *DB) {
-	t.Cleanup(func() { db.wal.f.Close() })
+	t.Helper()
+	db.mu.Lock()
+	for db.imm != nil && db.bgErr == nil {
+		db.cond.Wait()
+	}
+	db.closed = true
+	db.mu.Unlock()
+	if err := db.lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		db.wal.f.Close()
+		db.manifest.f.Close()
+		for _, tf := range db.tables {
+			tf.f.Close()
+		}
+	})
+}
+
+// liveLog returns the path of the newest log in dir, which is the one an
+// open or closed DB writes to.
+func liveLog(t *testing.T, dir string) string {
+	t.Helper()
+	nums := filesOfType(t, dir, fileTypeLog)
+	if len(nums) == 0 {
+		t.Fatalf("no log in %s", dir)
+	}
+	return logFileName(dir, nums[len(nums)-1])
+}
+
+// filesOfType returns the numbers of the files of type typ in dir, in
+// increasing order.
+func filesOfType(t *testing.T, dir string, typ fileType) []uint64 {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nums []uint64
+	for _, entry := range entries {
+		if ft, num, ok := parseFileName(entry.Name()); ok && ft == typ {
+			nums = append(nums, num)
+		}
+	}
+	slices.Sort(nums)
+	return nums
 }
 
 func TestDBPutGetDelete(t *testing.T) {
@@ -128,7 +181,7 @@ func TestDBReopenWithTornTail(t *testing.T) {
 	b.Put([]byte("c"), []byte("3"))
 	b.setSeq(3)
 	rec := encodeRecord(recFull, b.encoded())
-	f, err := os.OpenFile(filepath.Join(dir, walFileName), os.O_WRONLY|os.O_APPEND, 0)
+	f, err := os.OpenFile(liveLog(t, dir), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +312,7 @@ func TestDBWriteEmptyBatch(t *testing.T) {
 		t.Fatalf("seq = %d after empty batch, want 0", db.seq)
 	}
 	db.Close()
-	if size := fileSize(t, filepath.Join(dir, walFileName)); size != 0 {
+	if size := fileSize(t, liveLog(t, dir)); size != 0 {
 		t.Fatalf("log size = %d after empty batch, want 0", size)
 	}
 }
@@ -304,7 +357,7 @@ func TestDBTornBatchIsAtomic(t *testing.T) {
 	b.Delete([]byte("keep"))
 	b.setSeq(2)
 	rec := encodeRecord(recFull, b.encoded())
-	f, err := os.OpenFile(filepath.Join(dir, walFileName), os.O_WRONLY|os.O_APPEND, 0)
+	f, err := os.OpenFile(liveLog(t, dir), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +397,11 @@ func TestDBRejectsOversizedBatch(t *testing.T) {
 
 func TestDBRejectsSeqGap(t *testing.T) {
 	dir := t.TempDir()
-	l, err := OpenWAL(filepath.Join(dir, walFileName))
+	db := openDB(t, dir)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l, err := OpenWAL(logFileName(dir, db.nextFileNum))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +440,17 @@ func TestDBSeqExhausted(t *testing.T) {
 // TestDBModel applies random puts, deletes and multi-entry batches over a
 // small key space and compares the DB against a map after every phase:
 // while running, after a crash, and after more writes on the recovered DB.
+// It runs once with every entry in the MemTable and once with a MemTable
+// small enough to flush many tables.
 func TestDBModel(t *testing.T) {
+	for _, size := range []int{0, 512} {
+		t.Run(fmt.Sprintf("memtable=%d", size), func(t *testing.T) {
+			testDBModel(t, Options{MemTableSize: size})
+		})
+	}
+}
+
+func testDBModel(t *testing.T, opts Options) {
 	const keys = 40
 	r := rand.New(rand.NewPCG(3, 4))
 	dir := t.TempDir()
@@ -431,18 +498,18 @@ func TestDBModel(t *testing.T) {
 		}
 	}
 
-	db := openDB(t, dir)
+	db := openDBWith(t, dir, opts)
 	randomWrites(db, 2000)
 	check(db, "live")
 	crash(t, db)
 
-	db = openDB(t, dir)
+	db = openDBWith(t, dir, opts)
 	check(db, "after crash")
 	randomWrites(db, 2000)
 	check(db, "after more writes")
 	db.Close()
 
-	db = openDB(t, dir)
+	db = openDBWith(t, dir, opts)
 	defer db.Close()
 	check(db, "after reopen")
 }

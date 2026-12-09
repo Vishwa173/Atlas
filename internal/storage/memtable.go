@@ -111,6 +111,20 @@ func (m *MemTable) ApproximateSize() int {
 	return m.size
 }
 
+// forEach calls fn with every entry in increasing internal key order,
+// stopping at the first error. fn must not modify ikey or value, and must not
+// insert into m.
+func (m *MemTable) forEach(fn func(ikey, value []byte) error) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for n := m.head.next[0]; n != nil; n = n.next[0] {
+		if err := fn(n.ikey, n.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // findGreaterOrEqual returns the first node whose key is at or after ikey, or
 // nil if there is none. If prev is not nil, prev[i] is set to the last node
 // before ikey on level i, for each level in use. The caller must hold m.mu.

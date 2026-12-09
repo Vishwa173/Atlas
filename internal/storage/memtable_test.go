@@ -220,3 +220,34 @@ func BenchmarkMemTableGet(b *testing.B) {
 		}
 	}
 }
+
+func TestMemTableForEach(t *testing.T) {
+	m := NewMemTable()
+	m.Insert(1, kindPut, []byte("b"), []byte("1"))
+	m.Insert(2, kindPut, []byte("a"), []byte("2"))
+	m.Insert(3, kindDelete, []byte("b"), nil)
+	m.Insert(4, kindPut, []byte("c"), []byte("4"))
+
+	var got []string
+	err := m.forEach(func(ikey, value []byte) error {
+		key, seq, kind, err := parseInternalKey(ikey)
+		if err != nil {
+			return err
+		}
+		got = append(got, fmt.Sprintf("%s@%d/%d=%s", key, seq, kind, value))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("forEach: %v", err)
+	}
+	want := []string{"a@2/1=2", "b@3/0=", "b@1/1=1", "c@4/1=4"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("forEach visited %v, want %v", got, want)
+	}
+
+	stop := fmt.Errorf("stop")
+	calls := 0
+	if err := m.forEach(func(_, _ []byte) error { calls++; return stop }); err != stop || calls != 1 {
+		t.Fatalf("forEach with failing fn: err = %v after %d calls, want stop after 1", err, calls)
+	}
+}

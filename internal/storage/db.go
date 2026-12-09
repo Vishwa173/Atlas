@@ -3,13 +3,15 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
-// walFileName is the name of the write-ahead log inside a database directory.
-const walFileName = "wal.log"
+// defaultMemTableSize is the MemTable size at which it is flushed to a table.
+const defaultMemTableSize = 4 << 20
 
 var (
 	// ErrNotFound is returned by Get when the key has no value.
@@ -31,31 +33,210 @@ type Options struct {
 	// it, acknowledged writes survive a process crash but may be lost on
 	// power failure or an operating system crash.
 	SyncWrites bool
+	// MemTableSize is the approximate size in bytes at which the MemTable
+	// is flushed to a table. Zero means 4 MiB.
+	MemTableSize int
 }
 
-// DB is a key-value store. Writes are appended to a write-ahead log and then
-// inserted into a MemTable, which serves reads; Open rebuilds the MemTable by
-// replaying the log. Every entry is tagged with a sequence number, assigned
-// in write order. It is safe for concurrent use.
+// DB is a key-value store built as a log-structured merge tree. Writes are
+// appended to a write-ahead log and inserted into a MemTable. A full
+// MemTable becomes immutable and is flushed to a level-0 table in the
+// background while a new MemTable and log take writes. The set of live
+// tables is recorded in a MANIFEST, so that Open can rebuild it. Every entry
+// is tagged with a sequence number, assigned in write order. A DB is safe for
+// concurrent use, and holds a lock on its directory while open.
 type DB struct {
-	mu     sync.RWMutex
+	dir          string
+	lock         *os.File
+	sync         bool
+	memTableSize int
+
+	mu   sync.RWMutex
+	cond *sync.Cond // signalled when a flush finishes; uses mu
+
 	wal    *WAL
+	logNum uint64 // number of wal
 	mem    *MemTable
-	seq    uint64 // sequence number of the most recent entry
-	sync   bool
+
+	// imm is the MemTable being flushed, or nil. immLogNum is the log that
+	// holds its entries and immSeq the last sequence number in it.
+	imm       *MemTable
+	immLogNum uint64
+	immSeq    uint64
+
+	version     *Version
+	tables      map[uint64]*tableFile // open tables by file number
+	manifest    *WAL
+	nextFileNum uint64
+	seq         uint64 // sequence number of the most recent entry
+
+	bgErr  error // first background flush error; fails every later write
 	closed bool
 }
 
-// Open opens the database in dir, creating the directory if needed, and
-// recovers its contents from the log.
+// tableFile is an open table.
+type tableFile struct {
+	f *os.File
+	r *tableReader
+}
+
+// Open opens the database in dir, creating the directory and an empty
+// database if needed. It rebuilds the set of live tables from the MANIFEST,
+// replays logs that were not yet flushed and writes their contents to a new
+// table, starts a new MANIFEST and log, and deletes obsolete files.
 func Open(dir string, opts Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, walFileName)
+	lock, err := lockDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	db := &DB{
+		dir:          dir,
+		lock:         lock,
+		sync:         opts.SyncWrites,
+		memTableSize: opts.MemTableSize,
+		mem:          NewMemTable(),
+		tables:       make(map[uint64]*tableFile),
+	}
+	if db.memTableSize <= 0 {
+		db.memTableSize = defaultMemTableSize
+	}
+	db.cond = sync.NewCond(&db.mu)
+	if err := db.recover(); err != nil {
+		db.closeFiles()
+		return nil, err
+	}
+	return db, nil
+}
+
+// recover loads the database state from dir. See Open.
+func (db *DB) recover() error {
+	st, err := loadManifest(db.dir)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(db.dir)
+	if err != nil {
+		return err
+	}
+	// Logs created after the last flush are not recorded in the MANIFEST,
+	// and must still be replayed and never reused.
+	var logs []uint64
+	for _, entry := range entries {
+		typ, num, ok := parseFileName(entry.Name())
+		if !ok {
+			continue
+		}
+		if typ == fileTypeLog || typ == fileTypeTable || typ == fileTypeManifest {
+			st.nextFileNum = max(st.nextFileNum, num+1)
+		}
+		if typ == fileTypeLog && num >= st.logNum {
+			logs = append(logs, num)
+		}
+	}
+	slices.Sort(logs)
 
 	mem := NewMemTable()
-	var seq uint64
+	seq := st.lastSeq
+	for _, num := range logs {
+		if seq, err = replayLog(logFileName(db.dir, num), mem, seq); err != nil {
+			return err
+		}
+	}
+
+	v := st.version
+	if mem.Len() > 0 {
+		num := st.nextFileNum
+		st.nextFileNum++
+		meta, err := writeMemTable(db.dir, num, mem)
+		if err != nil {
+			return err
+		}
+		e := &versionEdit{}
+		e.addFile(0, meta)
+		if v, err = v.apply(e); err != nil {
+			return err
+		}
+	}
+
+	// A fresh MANIFEST holding a single snapshot edit replaces the old one,
+	// which keeps the MANIFEST from growing without bound across restarts.
+	manifestNum := st.nextFileNum
+	logNum := st.nextFileNum + 1
+	st.nextFileNum += 2
+	snap := v.snapshotEdit()
+	snap.setLogNum(logNum)
+	snap.setNextFileNum(st.nextFileNum)
+	snap.setLastSeq(seq)
+	if db.manifest, err = OpenWAL(manifestFileName(db.dir, manifestNum)); err != nil {
+		return err
+	}
+	if err := db.manifest.Append(snap.encode(), true); err != nil {
+		return err
+	}
+	if err := setCurrent(db.dir, manifestNum); err != nil {
+		return err
+	}
+
+	if db.wal, err = OpenWAL(logFileName(db.dir, logNum)); err != nil {
+		return err
+	}
+	for _, files := range v.levels {
+		for _, f := range files {
+			t, err := openTableFile(db.dir, f)
+			if err != nil {
+				return err
+			}
+			db.tables[f.num] = t
+		}
+	}
+	db.logNum = logNum
+	db.version = v
+	db.nextFileNum = st.nextFileNum
+	db.seq = seq
+	db.removeObsoleteFiles(manifestNum)
+	return nil
+}
+
+// loadManifest returns the state recorded in the MANIFEST named by CURRENT,
+// or the state of an empty database if there is no CURRENT.
+func loadManifest(dir string) (manifestState, error) {
+	num, exists, err := readCurrent(dir)
+	if err != nil {
+		return manifestState{}, err
+	}
+	if !exists {
+		if err := checkNoDatabaseFiles(dir); err != nil {
+			return manifestState{}, err
+		}
+		return manifestState{version: &Version{}, nextFileNum: 1}, nil
+	}
+	return replayManifest(manifestFileName(dir, num))
+}
+
+// checkNoDatabaseFiles returns errBadManifest if dir holds a log, table or
+// MANIFEST. Without CURRENT such files cannot be trusted, and treating the
+// directory as a new database would delete every table as obsolete.
+func checkNoDatabaseFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		typ, _, ok := parseFileName(entry.Name())
+		if ok && (typ == fileTypeLog || typ == fileTypeTable || typ == fileTypeManifest) {
+			return fmt.Errorf("%w: CURRENT missing but %s exists", errBadManifest, entry.Name())
+		}
+	}
+	return nil
+}
+
+// replayLog applies every batch in the log at path to mem, checking that
+// sequence numbers continue from seq, and returns the last sequence number
+// applied.
+func replayLog(path string, mem *MemTable, seq uint64) (uint64, error) {
 	err := ReplayWAL(path, func(payload []byte) error {
 		b, err := decodeBatch(payload)
 		if err != nil {
@@ -71,18 +252,44 @@ func Open(dir string, opts Options) (*DB, error) {
 		seq += uint64(b.Count())
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	wal, err := OpenWAL(path)
-	if err != nil {
-		return nil, err
-	}
-	return &DB{wal: wal, mem: mem, seq: seq, sync: opts.SyncWrites}, nil
+	return seq, err
 }
 
-// Get returns a copy of the latest value stored for key, or ErrNotFound.
+// removeObsoleteFiles deletes files that the database no longer uses: logs
+// that have been flushed, tables that are not live, old MANIFESTs and
+// leftover temporary files. Failures are ignored, since a file that remains
+// is deleted by the next attempt.
+func (db *DB) removeObsoleteFiles(manifestNum uint64) {
+	entries, err := os.ReadDir(db.dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		typ, num, ok := parseFileName(entry.Name())
+		if !ok {
+			continue
+		}
+		var obsolete bool
+		switch typ {
+		case fileTypeLog:
+			obsolete = num < db.logNum
+		case fileTypeTable:
+			obsolete = !db.version.contains(num)
+		case fileTypeManifest:
+			obsolete = num != manifestNum
+		case fileTypeTemp:
+			obsolete = true
+		}
+		if obsolete {
+			os.Remove(filepath.Join(db.dir, entry.Name()))
+		}
+	}
+}
+
+// Get returns a copy of the latest value stored for key, or ErrNotFound. It
+// searches the MemTable, then the MemTable being flushed, then the tables
+// from newest to oldest, and stops at the first entry for key, which may be
+// a tombstone.
 func (db *DB) Get(key []byte) ([]byte, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -90,10 +297,37 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 		return nil, ErrClosed
 	}
 	value, kind, ok := db.mem.Get(key, db.seq)
+	if !ok && db.imm != nil {
+		value, kind, ok = db.imm.Get(key, db.seq)
+	}
+	if !ok {
+		var err error
+		if value, kind, ok, err = db.getFromTables(key, db.seq); err != nil {
+			return nil, err
+		}
+	}
 	if !ok || kind == kindDelete {
 		return nil, ErrNotFound
 	}
 	return bytes.Clone(value), nil
+}
+
+// getFromTables looks up key in the live tables. Level 0 is searched newest
+// first; within a deeper level at most one table covers the key. The caller
+// must hold db.mu.
+func (db *DB) getFromTables(key []byte, seq uint64) (value []byte, kind keyKind, ok bool, err error) {
+	for _, files := range db.version.levels {
+		for _, f := range files {
+			if !f.mayContain(key) {
+				continue
+			}
+			value, kind, ok, err = db.tables[f.num].r.get(key, seq)
+			if err != nil || ok {
+				return value, kind, ok, err
+			}
+		}
+	}
+	return nil, 0, false, nil
 }
 
 // Put sets the value for key.
@@ -115,6 +349,9 @@ func (db *DB) Delete(key []byte) error {
 // added, so a later entry for the same key overrides an earlier one. Write
 // assigns sequence numbers to b; the batch may be reset and reused once
 // Write returns.
+//
+// If the MemTable is full, Write first switches to a new one, waiting for a
+// previous flush to finish if necessary.
 func (db *DB) Write(b *Batch) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -124,6 +361,9 @@ func (db *DB) Write(b *Batch) error {
 	n := uint64(b.Count())
 	if n == 0 {
 		return nil
+	}
+	if err := db.makeRoomForWrite(); err != nil {
+		return err
 	}
 	if db.seq > maxSeq-n {
 		return ErrSeqExhausted
@@ -138,7 +378,105 @@ func (db *DB) Write(b *Batch) error {
 	return nil
 }
 
-// Close syncs and closes the log. Later operations return ErrClosed.
+// makeRoomForWrite ensures the MemTable has room for a write, switching to a
+// new MemTable and log if it is full. The caller must hold db.mu, which is
+// released while waiting for a flush.
+func (db *DB) makeRoomForWrite() error {
+	for {
+		switch {
+		case db.closed:
+			return ErrClosed
+		case db.bgErr != nil:
+			return db.bgErr
+		case db.mem.ApproximateSize() < db.memTableSize:
+			return nil
+		case db.imm != nil:
+			db.cond.Wait()
+		default:
+			return db.rotateMemTable()
+		}
+	}
+}
+
+// rotateMemTable makes the MemTable immutable, starts a new MemTable and log
+// for later writes, and starts flushing the old MemTable in the background.
+// The caller must hold db.mu and ensure db.imm is nil.
+func (db *DB) rotateMemTable() error {
+	num := db.nextFileNum
+	wal, err := OpenWAL(logFileName(db.dir, num))
+	if err != nil {
+		return err
+	}
+	db.nextFileNum++
+	if err := db.wal.Close(); err != nil {
+		wal.Close()
+		db.bgErr = err
+		return err
+	}
+	db.imm, db.immLogNum, db.immSeq = db.mem, db.logNum, db.seq
+	db.mem, db.wal, db.logNum = NewMemTable(), wal, num
+	go db.flushImm()
+	return nil
+}
+
+// flushImm writes db.imm to a level-0 table and records it in the MANIFEST.
+// The table is written and synced before the edit is committed, and the
+// MemTable's log is deleted only after, so a crash at any point leaves the
+// entries in a log that will be replayed or in a live table. On failure it
+// records the error in db.bgErr and keeps the MemTable, whose log stays.
+func (db *DB) flushImm() {
+	db.mu.Lock()
+	imm, num := db.imm, db.nextFileNum
+	db.nextFileNum++
+	db.mu.Unlock()
+
+	meta, err := writeMemTable(db.dir, num, imm)
+	var t *tableFile
+	if err == nil {
+		t, err = openTableFile(db.dir, &meta)
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	defer db.cond.Broadcast()
+	if err == nil {
+		err = db.commitFlush(meta, t)
+	}
+	if err != nil {
+		if t != nil {
+			t.f.Close()
+		}
+		db.bgErr = err
+		return
+	}
+	db.imm = nil
+	os.Remove(logFileName(db.dir, db.immLogNum))
+}
+
+// commitFlush appends the edit that adds the flushed table and installs the
+// resulting version. The caller must hold db.mu.
+func (db *DB) commitFlush(meta fileMeta, t *tableFile) error {
+	e := &versionEdit{}
+	e.addFile(0, meta)
+	e.setLogNum(db.logNum)
+	e.setNextFileNum(db.nextFileNum)
+	e.setLastSeq(db.immSeq)
+	v, err := db.version.apply(e)
+	if err != nil {
+		return err
+	}
+	if err := db.manifest.Append(e.encode(), true); err != nil {
+		return err
+	}
+	db.version = v
+	db.tables[meta.num] = t
+	return nil
+}
+
+// Close waits for a running flush, then closes the log, the MANIFEST and the
+// tables, and releases the directory lock. Entries still in the MemTable are
+// recovered from the log by the next Open. Later operations return
+// ErrClosed.
 func (db *DB) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -146,8 +484,84 @@ func (db *DB) Close() error {
 		return ErrClosed
 	}
 	db.closed = true
-	db.mem = nil
-	return db.wal.Close()
+	for db.imm != nil && db.bgErr == nil {
+		db.cond.Wait()
+	}
+	db.cond.Broadcast()
+	err := db.closeFiles()
+	db.mem, db.imm = nil, nil
+	return err
+}
+
+// closeFiles closes every open file and releases the lock, returning the
+// first error.
+func (db *DB) closeFiles() error {
+	var errs []error
+	if db.wal != nil {
+		errs = append(errs, db.wal.Close())
+	}
+	if db.manifest != nil {
+		errs = append(errs, db.manifest.Close())
+	}
+	for _, t := range db.tables {
+		errs = append(errs, t.f.Close())
+	}
+	errs = append(errs, db.lock.Close())
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeMemTable writes the contents of mem to a new table numbered num, syncs it
+// and its directory entry, and returns its metadata. mem must not be empty.
+// On failure the partial file is removed.
+func writeMemTable(dir string, num uint64, mem *MemTable) (meta fileMeta, err error) {
+	path := tableFileName(dir, num)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fileMeta{}, err
+	}
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			os.Remove(path)
+		}
+	}()
+
+	w := newTableWriter(f, tableOptions{})
+	if err := mem.forEach(w.Add); err != nil {
+		return fileMeta{}, err
+	}
+	tm, err := w.Finish()
+	if err != nil {
+		return fileMeta{}, err
+	}
+	if err := f.Sync(); err != nil {
+		return fileMeta{}, err
+	}
+	if err := syncDir(dir); err != nil {
+		return fileMeta{}, err
+	}
+	return fileMeta{num: num, size: tm.size, smallest: tm.smallest, largest: tm.largest}, nil
+}
+
+// openTableFile opens the table described by meta.
+func openTableFile(dir string, meta *fileMeta) (*tableFile, error) {
+	f, err := os.Open(tableFileName(dir, meta.num))
+	if err != nil {
+		return nil, err
+	}
+	r, err := openTable(f, meta.size)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &tableFile{f: f, r: r}, nil
 }
 
 // applyBatch inserts every entry of b into mem. Replay and live writes share
