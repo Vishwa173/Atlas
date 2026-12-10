@@ -21,12 +21,13 @@ const (
 	crashKeys     = 400
 )
 
-// crashOptions makes flushes and compactions frequent, so that kills land
-// during them as well as during plain writes.
+// crashOptions makes flushes and compactions at every level frequent, so
+// that kills land during them as well as during plain writes.
 var crashOptions = Options{
 	SyncWrites:     true,
 	MemTableSize:   16 << 10,
-	TargetFileSize: 32 << 10,
+	TargetFileSize: 16 << 10,
+	BaseLevelSize:  32 << 10,
 }
 
 // crashOp returns write i of the given round. The sequence is deterministic,

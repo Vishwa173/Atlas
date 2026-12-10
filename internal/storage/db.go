@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"sync"
 )
 
@@ -40,6 +41,10 @@ type Options struct {
 	// TargetFileSize is the approximate size in bytes of the tables that
 	// compaction writes. Zero means 2 MiB.
 	TargetFileSize int
+	// BaseLevelSize is the total size in bytes that level 1 may hold before
+	// it is compacted into level 2. Each deeper level may hold ten times the
+	// level above it. Zero means 10 MiB.
+	BaseLevelSize int
 }
 
 // DB is a key-value store built as a log-structured merge tree. Writes are
@@ -55,6 +60,7 @@ type DB struct {
 	sync           bool
 	memTableSize   int
 	targetFileSize uint64
+	baseLevelSize  uint64
 
 	mu   sync.RWMutex
 	cond *sync.Cond // signalled when a flush or compaction finishes; uses mu
@@ -78,6 +84,11 @@ type DB struct {
 	// snapshots holds the live *Snapshot values, oldest first.
 	snapshots list.List
 
+	// compactPointer holds, for each level, the largest internal key of the
+	// last compaction from that level. The next one starts after it, so
+	// that compactions rotate through the key space.
+	compactPointer [numLevels][]byte
+
 	compacting bool  // a compaction is running
 	bgErr      error // first background error; fails every later write
 	closed     bool
@@ -87,6 +98,8 @@ type DB struct {
 // dbStats counts the background work a DB has done since it was opened.
 type dbStats struct {
 	flushes, compactions int
+	// moves counts compactions that moved a table down a level unchanged.
+	moves int
 	// flushBytes and compactionBytes count the table bytes each wrote.
 	flushBytes, compactionBytes uint64
 }
@@ -132,6 +145,10 @@ func Open(dir string, opts Options) (*DB, error) {
 	db.targetFileSize = defaultTargetFileSize
 	if opts.TargetFileSize > 0 {
 		db.targetFileSize = uint64(opts.TargetFileSize)
+	}
+	db.baseLevelSize = defaultBaseLevelSize
+	if opts.BaseLevelSize > 0 {
+		db.baseLevelSize = uint64(opts.BaseLevelSize)
 	}
 	db.cond = sync.NewCond(&db.mu)
 	if err := db.recover(); err != nil {
@@ -354,18 +371,39 @@ func (db *DB) get(key []byte, snap *Snapshot) ([]byte, error) {
 // first; within a deeper level at most one table covers the key. The caller
 // must hold db.mu.
 func (db *DB) getFromTables(key []byte, seq uint64) (value []byte, kind keyKind, ok bool, err error) {
-	for _, files := range db.version.levels {
-		for _, f := range files {
-			if !f.mayContain(key) {
-				continue
-			}
-			value, kind, ok, err = db.tables[f.num].r.get(key, seq)
-			if err != nil || ok {
-				return value, kind, ok, err
-			}
+	for _, f := range db.version.levels[0] {
+		if !f.mayContain(key) {
+			continue
+		}
+		value, kind, ok, err = db.tables[f.num].r.get(key, seq)
+		if err != nil || ok {
+			return value, kind, ok, err
+		}
+	}
+	for _, files := range db.version.levels[1:] {
+		f := findFile(files, key)
+		if f == nil {
+			continue
+		}
+		value, kind, ok, err = db.tables[f.num].r.get(key, seq)
+		if err != nil || ok {
+			return value, kind, ok, err
 		}
 	}
 	return nil, 0, false, nil
+}
+
+// findFile returns the table in files, a level below 0, whose key range
+// holds key, or nil if there is none. Tables in such a level are sorted and
+// do not overlap, so at most one can hold the key.
+func findFile(files []*fileMeta, key []byte) *fileMeta {
+	i := sort.Search(len(files), func(i int) bool {
+		return bytes.Compare(files[i].largestUserKey(), key) >= 0
+	})
+	if i < len(files) && files[i].mayContain(key) {
+		return files[i]
+	}
+	return nil
 }
 
 // Put sets the value for key.

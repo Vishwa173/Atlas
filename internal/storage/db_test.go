@@ -450,6 +450,10 @@ func TestDBModel(t *testing.T) {
 			testDBModel(t, Options{MemTableSize: size})
 		})
 	}
+	// Tiny tables and levels push data through every level.
+	t.Run("multilevel", func(t *testing.T) {
+		testDBModel(t, Options{MemTableSize: 256, TargetFileSize: 256, BaseLevelSize: 512})
+	})
 }
 
 func testDBModel(t *testing.T, opts Options) {
