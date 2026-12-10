@@ -70,7 +70,11 @@ func (it *blockIter) next() bool {
 		return false
 	}
 	key, rest, ok := readLengthPrefixed(it.rest)
-	if !ok || len(key) < trailerSize {
+	if !ok {
+		it.err = errBadTable
+		return false
+	}
+	if _, _, _, err := parseInternalKey(key); err != nil {
 		it.err = errBadTable
 		return false
 	}

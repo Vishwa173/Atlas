@@ -304,12 +304,13 @@ func TestDBIteratorBadKind(t *testing.T) {
 	bad := makeInternalKey([]byte("a"), 1, kindPut)
 	bad[len(bad)-trailerSize] = 7 // no such kind
 	data.add(bad, []byte("v"))
-	index.add(bad, appendBlockHandle(nil, blockHandle{offset: 0, length: uint64(len(data.finish()))}))
+	good := makeInternalKey([]byte("a"), 1, kindPut)
+	index.add(good, appendBlockHandle(nil, blockHandle{offset: 0, length: uint64(len(data.finish()))}))
 	tr := openTestTable(t, craftTable(data.finish(), filter.finish(10), index.finish()))
 
 	it := &Iterator{merge: newMergingIter(tr.newIter()), seq: maxSeq}
-	if it.First() || it.Err() != errBadInternalKey {
-		t.Fatalf("First over an entry of unknown kind: err = %v, want errBadInternalKey", it.Err())
+	if it.First() || it.Err() != errBadTable {
+		t.Fatalf("First over an entry of unknown kind: err = %v, want errBadTable", it.Err())
 	}
 }
 

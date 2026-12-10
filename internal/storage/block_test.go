@@ -130,6 +130,9 @@ func TestBlockIterMalformed(t *testing.T) {
 	b.add(makeInternalKey([]byte("k"), 1, kindPut), []byte("value"))
 	good := b.finish()
 
+	var bad blockBuilder
+	bad.add(append([]byte("k"), 0x76, 0, 0, 0, 0, 0, 0, 0), []byte("value"))
+
 	for _, tc := range []struct {
 		name string
 		data []byte
@@ -138,6 +141,7 @@ func TestBlockIterMalformed(t *testing.T) {
 		{"truncated key", good[:3]},
 		{"short key", []byte{2, 'a', 'b', 0}},
 		{"bad length", []byte{0xff}},
+		{"bad key kind", bad.finish()},
 	} {
 		it := newBlockIter(tc.data)
 		for it.next() {
