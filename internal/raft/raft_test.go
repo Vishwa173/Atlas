@@ -173,3 +173,32 @@ func TestHandleAppendEntriesHeartbeat(t *testing.T) {
 		})
 	}
 }
+
+func TestStepDownTimer(t *testing.T) {
+	cases := []struct {
+		from      State
+		wantReset bool
+	}{
+		{Follower, false},
+		{Candidate, false},
+		{Leader, true}, // its deadline went stale while it led
+	}
+	for _, tc := range cases {
+		t.Run(tc.from.String(), func(t *testing.T) {
+			rf := newIdleNode(t)
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+			rf.currentTerm, rf.state = 3, tc.from
+			rf.electionDeadline = time.Time{}
+
+			rf.stepDown(4)
+
+			if rf.state != Follower || rf.currentTerm != 4 {
+				t.Fatalf("state=%v term=%d, want follower in term 4", rf.state, rf.currentTerm)
+			}
+			if reset := !rf.electionDeadline.IsZero(); reset != tc.wantReset {
+				t.Fatalf("election timer reset = %v, want %v", reset, tc.wantReset)
+			}
+		})
+	}
+}

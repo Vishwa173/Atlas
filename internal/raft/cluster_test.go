@@ -16,6 +16,9 @@ var testConfig = Config{
 // checkTimeout bounds how long a check waits for the cluster to settle.
 const checkTimeout = 5 * time.Second
 
+// pollInterval is how often checks sample the nodes' state.
+const pollInterval = 10 * time.Millisecond
+
 // cluster is a test harness: n Raft nodes on one in-memory Network.
 type cluster struct {
 	t         *testing.T
@@ -49,6 +52,19 @@ func (c *cluster) stop() {
 	}
 }
 
+// disconnect cuts node i off the network. It keeps running and may still
+// believe it is leader; checks ignore it until it is reconnected.
+func (c *cluster) disconnect(i int) {
+	c.net.Disconnect(i)
+	c.connected[i] = false
+}
+
+// connect puts node i back on the network.
+func (c *cluster) connect(i int) {
+	c.net.Connect(i)
+	c.connected[i] = true
+}
+
 // checkOneLeader waits until some connected node is leader and returns the
 // leader of the highest term. It fails if any term ever has two leaders.
 func (c *cluster) checkOneLeader() int {
@@ -74,7 +90,7 @@ func (c *cluster) checkOneLeader() int {
 		if len(leaders) > 0 {
 			return leaders[newest][0]
 		}
-		time.Sleep(testConfig.HeartbeatInterval)
+		time.Sleep(pollInterval)
 	}
 	c.t.Fatal("no leader elected")
 	return none
@@ -97,4 +113,34 @@ func (c *cluster) checkTerms() uint64 {
 		term, seen = t, true
 	}
 	return term
+}
+
+// checkNoLeader fails if any connected node believes it is leader.
+func (c *cluster) checkNoLeader() {
+	c.t.Helper()
+	for i, rf := range c.nodes {
+		if !c.connected[i] {
+			continue
+		}
+		if term, isLeader := rf.State(); isLeader {
+			c.t.Fatalf("node %d is leader in term %d, want no leader", i, term)
+		}
+	}
+}
+
+// checkNewLeader waits until a connected node leads a term later than
+// oldTerm and returns it. Unlike checkOneLeader, it is not satisfied by a
+// reconnected node that still believes it leads an older term.
+func (c *cluster) checkNewLeader(oldTerm uint64) int {
+	c.t.Helper()
+	deadline := time.Now().Add(checkTimeout)
+	for time.Now().Before(deadline) {
+		leader := c.checkOneLeader()
+		if term, _ := c.nodes[leader].State(); term > oldTerm {
+			return leader
+		}
+		time.Sleep(pollInterval)
+	}
+	c.t.Fatalf("no leader elected after term %d", oldTerm)
+	return none
 }

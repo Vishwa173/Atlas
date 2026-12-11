@@ -113,8 +113,7 @@ func New(me, n int, t Transport, cfg Config) *Raft {
 	rf.resetElectionTimer()
 	rf.mu.Unlock()
 
-	rf.wg.Add(1)
-	go rf.ticker()
+	rf.wg.Go(rf.ticker)
 	return rf
 }
 
@@ -137,7 +136,6 @@ func (rf *Raft) State() (term uint64, isLeader bool) {
 // ticker starts an election whenever a non-leader's election deadline
 // passes without it hearing from a leader or granting a vote.
 func (rf *Raft) ticker() {
-	defer rf.wg.Done()
 	t := time.NewTicker(tickInterval)
 	defer t.Stop()
 	for {
@@ -194,9 +192,7 @@ func (rf *Raft) startElection() {
 		if peer == rf.me {
 			continue
 		}
-		rf.wg.Add(1)
-		go func() {
-			defer rf.wg.Done()
+		rf.wg.Go(func() {
 			reply, err := rf.transport.RequestVote(rf.ctx, peer, &args)
 			if err != nil {
 				return
@@ -216,7 +212,7 @@ func (rf *Raft) startElection() {
 			if votes > rf.n/2 {
 				rf.becomeLeader()
 			}
-		}()
+		})
 	}
 }
 
@@ -227,18 +223,26 @@ func (rf *Raft) becomeLeader() {
 	rf.leaderID = rf.me
 	rf.logf("becomes leader")
 
-	rf.wg.Add(1)
-	go rf.heartbeatLoop(rf.currentTerm)
+	term := rf.currentTerm
+	rf.wg.Go(func() { rf.heartbeatLoop(term) })
 }
 
 // stepDown returns to follower. A higher term also clears the vote, since
-// votedFor is per term. The election timer is not reset: only hearing from a
-// current leader or granting a vote does that. Caller holds mu.
+// votedFor is per term.
+//
+// A follower's or candidate's election timer is not reset here: only hearing
+// from a current leader or granting a vote does that. A leader's is, because
+// it stopped counting while the node led and its deadline is long past;
+// without a fresh one, a deposed leader would start an election at once and
+// unseat the leader that just replaced it. Caller holds mu.
 func (rf *Raft) stepDown(term uint64) {
 	if term > rf.currentTerm {
 		rf.currentTerm = term
 		rf.votedFor = none
 		rf.leaderID = none
+	}
+	if rf.state == Leader {
+		rf.resetElectionTimer()
 	}
 	if rf.state != Follower {
 		rf.logf("steps down")
@@ -250,7 +254,6 @@ func (rf *Raft) stepDown(term uint64) {
 // HeartbeatInterval while the node is leader of term. Heartbeats assert
 // leadership so followers do not start elections (Raft §5.2).
 func (rf *Raft) heartbeatLoop(term uint64) {
-	defer rf.wg.Done()
 	t := time.NewTicker(rf.cfg.HeartbeatInterval)
 	defer t.Stop()
 	for {
@@ -268,8 +271,7 @@ func (rf *Raft) heartbeatLoop(term uint64) {
 		}
 		for peer := range rf.n {
 			if peer != rf.me {
-				rf.wg.Add(1)
-				go rf.sendHeartbeat(peer, &args)
+				rf.wg.Go(func() { rf.sendHeartbeat(peer, &args) })
 			}
 		}
 		rf.mu.Unlock()
@@ -285,7 +287,6 @@ func (rf *Raft) heartbeatLoop(term uint64) {
 // sendHeartbeat sends one heartbeat and steps down if the follower reports
 // a newer term.
 func (rf *Raft) sendHeartbeat(peer int, args *AppendEntriesArgs) {
-	defer rf.wg.Done()
 	reply, err := rf.transport.AppendEntries(rf.ctx, peer, args)
 	if err != nil {
 		return

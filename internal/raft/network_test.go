@@ -207,3 +207,17 @@ func TestNetworkContextCancel(t *testing.T) {
 		t.Fatalf("20 calls took %v after the context expired; want prompt failure", d)
 	}
 }
+
+func TestNetworkLatency(t *testing.T) {
+	net, _ := newTestNetwork(2)
+	const d = 20 * time.Millisecond
+	net.SetLatency(d)
+
+	start := time.Now()
+	if _, err := net.Transport(0).RequestVote(context.Background(), 1, &RequestVoteArgs{}); err != nil {
+		t.Fatal(err)
+	}
+	if rtt := time.Since(start); rtt < 2*d {
+		t.Fatalf("round trip took %v, want at least %v", rtt, 2*d)
+	}
+}

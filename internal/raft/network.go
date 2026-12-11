@@ -29,12 +29,18 @@ const (
 // Arguments are deep-copied before delivery, as a real network would
 // serialize them, so a handler can never alias the sender's memory.
 type Network struct {
-	mu         sync.Mutex
-	handlers   []Handler // nil while the node is down
-	connected  []bool
-	reliable   bool
-	longDelays bool
-	rpcs       atomic.Int64
+	mu        sync.Mutex
+	handlers  []Handler // nil while the node is down
+	connected []bool
+	settings  settings
+	rpcs      atomic.Int64
+}
+
+// settings are the network's adjustable fault and delay parameters.
+type settings struct {
+	reliable   bool          // false: random loss and delay
+	longDelays bool          // failed calls take up to longDelayMaxWait
+	latency    time.Duration // fixed one-way delay of every delivered message
 }
 
 // NewNetwork returns a reliable network of n nodes, all connected and none
@@ -43,7 +49,7 @@ func NewNetwork(n int) *Network {
 	net := &Network{
 		handlers:  make([]Handler, n),
 		connected: make([]bool, n),
-		reliable:  true,
+		settings:  settings{reliable: true},
 	}
 	for i := range net.connected {
 		net.connected[i] = true
@@ -78,7 +84,7 @@ func (net *Network) Disconnect(id int) {
 func (net *Network) SetReliable(reliable bool) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
-	net.reliable = reliable
+	net.settings.reliable = reliable
 }
 
 // SetLongDelays makes failed calls take up to longDelayMaxWait instead of
@@ -86,7 +92,15 @@ func (net *Network) SetReliable(reliable bool) {
 func (net *Network) SetLongDelays(long bool) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
-	net.longDelays = long
+	net.settings.longDelays = long
+}
+
+// SetLatency gives every delivered request and reply a fixed one-way delay,
+// so a call that succeeds takes at least 2*d.
+func (net *Network) SetLatency(d time.Duration) {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	net.settings.latency = d
 }
 
 // RPCCount returns the number of calls attempted so far, delivered or not.
@@ -100,14 +114,15 @@ func (net *Network) Transport(from int) Transport {
 }
 
 // route reports the handler for a call from -> to, or nil if either end is
-// disconnected or the destination is down.
-func (net *Network) route(from, to int) (h Handler, reliable, longDelays bool) {
+// disconnected or the destination is down, along with the current settings.
+func (net *Network) route(from, to int) (Handler, settings) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
+	var h Handler
 	if to >= 0 && to < len(net.handlers) && net.connected[from] && net.connected[to] {
 		h = net.handlers[to]
 	}
-	return h, net.reliable, net.longDelays
+	return h, net.settings
 }
 
 // netTransport is the Transport of one node on a Network.
@@ -135,23 +150,28 @@ func (t *netTransport) AppendEntries(ctx context.Context, peer int, args *Append
 func call[R any](ctx context.Context, net *Network, from, to int, handle func(Handler) *R) (*R, error) {
 	net.rpcs.Add(1)
 
-	h, reliable, longDelays := net.route(from, to)
-	if h == nil || (!reliable && rand.Float64() < unreliableDropRate) {
-		return nil, failAfterTimeout(ctx, longDelays)
+	h, s := net.route(from, to)
+	if h == nil || (!s.reliable && rand.Float64() < unreliableDropRate) {
+		return nil, failAfterTimeout(ctx, s.longDelays)
 	}
-	if !reliable {
-		if err := sleepCtx(ctx, rand.N(unreliableMaxDelay)); err != nil {
-			return nil, err
-		}
+	delay := s.latency
+	if !s.reliable {
+		delay += rand.N(unreliableMaxDelay)
+	}
+	if err := sleepCtx(ctx, delay); err != nil {
+		return nil, err
 	}
 
 	reply := handle(h)
 
 	// The reply travels back over the network too: it is lost if either end
 	// was disconnected while the handler ran, or by random loss.
-	h, reliable, longDelays = net.route(from, to)
-	if h == nil || (!reliable && rand.Float64() < unreliableDropRate) {
-		return nil, failAfterTimeout(ctx, longDelays)
+	h, s = net.route(from, to)
+	if h == nil || (!s.reliable && rand.Float64() < unreliableDropRate) {
+		return nil, failAfterTimeout(ctx, s.longDelays)
+	}
+	if err := sleepCtx(ctx, s.latency); err != nil {
+		return nil, err
 	}
 	return reply, nil
 }
