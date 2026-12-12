@@ -20,6 +20,10 @@ const (
 	unreliableMaxDelay = 27 * time.Millisecond  // added to each delivered request
 	unreachableMaxWait = 100 * time.Millisecond // how long a failed call takes to fail
 	longDelayMaxWait   = 2 * time.Second        // the same, with long delays enabled
+
+	reorderRate     = 0.3                    // per delivered message, with reordering on
+	reorderMinDelay = 200 * time.Millisecond // a held-back message waits at least this
+	reorderMaxDelay = 2 * time.Second        // and at most this
 )
 
 // Network is an in-memory network connecting nodes 0..n-1 in one process.
@@ -28,9 +32,14 @@ const (
 //
 // Arguments are deep-copied before delivery, as a real network would
 // serialize them, so a handler can never alias the sender's memory.
+//
+// Unregistering a node behaves like a crash: no handler of the old instance
+// runs once Register(id, nil) returns, even for a request already in flight.
 type Network struct {
 	mu        sync.Mutex
-	handlers  []Handler // nil while the node is down
+	idle      *sync.Cond // on mu; signalled when a handler call finishes
+	handlers  []Handler  // nil while the node is down
+	inflight  []int      // handler calls running on each node
 	connected []bool
 	settings  settings
 	rpcs      atomic.Int64
@@ -40,7 +49,20 @@ type Network struct {
 type settings struct {
 	reliable   bool          // false: random loss and delay
 	longDelays bool          // failed calls take up to longDelayMaxWait
+	reordering bool          // some messages are held back for a long time
 	latency    time.Duration // fixed one-way delay of every delivered message
+}
+
+// delay returns how long one message waits before delivery.
+func (s settings) delay(request bool) time.Duration {
+	d := s.latency
+	if !s.reliable && request {
+		d += rand.N(unreliableMaxDelay)
+	}
+	if s.reordering && rand.Float64() < reorderRate {
+		d += reorderMinDelay + rand.N(reorderMaxDelay-reorderMinDelay)
+	}
+	return d
 }
 
 // NewNetwork returns a reliable network of n nodes, all connected and none
@@ -48,9 +70,11 @@ type settings struct {
 func NewNetwork(n int) *Network {
 	net := &Network{
 		handlers:  make([]Handler, n),
+		inflight:  make([]int, n),
 		connected: make([]bool, n),
 		settings:  settings{reliable: true},
 	}
+	net.idle = sync.NewCond(&net.mu)
 	for i := range net.connected {
 		net.connected[i] = true
 	}
@@ -58,11 +82,36 @@ func NewNetwork(n int) *Network {
 }
 
 // Register sets the handler that receives RPCs addressed to node id.
-// A nil handler marks the node as down: calls to it fail.
+// A nil handler marks the node as down: calls to it fail, and Register waits
+// for handler calls already running on the old handler to return.
 func (net *Network) Register(id int, h Handler) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
 	net.handlers[id] = h
+	for h == nil && net.inflight[id] > 0 {
+		net.idle.Wait()
+	}
+}
+
+// begin claims delivery of a call routed to h at node to. It fails if h is
+// no longer the registered handler or either end has been disconnected
+// since the call was routed. A successful begin must be paired with end.
+func (net *Network) begin(from, to int, h Handler) bool {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	if net.handlers[to] != h || !net.connected[from] || !net.connected[to] {
+		return false
+	}
+	net.inflight[to]++
+	return true
+}
+
+// end releases a delivery claimed by begin.
+func (net *Network) end(to int) {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	net.inflight[to]--
+	net.idle.Broadcast()
 }
 
 // Connect reattaches node id to the network.
@@ -93,6 +142,15 @@ func (net *Network) SetLongDelays(long bool) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
 	net.settings.longDelays = long
+}
+
+// SetReordering holds back a random share of requests and replies for a
+// long time (reorderMinDelay to reorderMaxDelay), so they arrive after
+// messages sent well after them.
+func (net *Network) SetReordering(on bool) {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	net.settings.reordering = on
 }
 
 // SetLatency gives every delivered request and reply a fixed one-way delay,
@@ -154,15 +212,17 @@ func call[R any](ctx context.Context, net *Network, from, to int, handle func(Ha
 	if h == nil || (!s.reliable && rand.Float64() < unreliableDropRate) {
 		return nil, failAfterTimeout(ctx, s.longDelays)
 	}
-	delay := s.latency
-	if !s.reliable {
-		delay += rand.N(unreliableMaxDelay)
-	}
-	if err := sleepCtx(ctx, delay); err != nil {
+	if err := sleepCtx(ctx, s.delay(true)); err != nil {
 		return nil, err
 	}
 
+	// The destination may have crashed or been cut off while the request
+	// was in flight; then it never arrives.
+	if !net.begin(from, to, h) {
+		return nil, failAfterTimeout(ctx, s.longDelays)
+	}
 	reply := handle(h)
+	net.end(to)
 
 	// The reply travels back over the network too: it is lost if either end
 	// was disconnected while the handler ran, or by random loss.
@@ -170,7 +230,7 @@ func call[R any](ctx context.Context, net *Network, from, to int, handle func(Ha
 	if h == nil || (!s.reliable && rand.Float64() < unreliableDropRate) {
 		return nil, failAfterTimeout(ctx, s.longDelays)
 	}
-	if err := sleepCtx(ctx, s.latency); err != nil {
+	if err := sleepCtx(ctx, s.delay(false)); err != nil {
 		return nil, err
 	}
 	return reply, nil

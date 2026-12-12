@@ -221,3 +221,88 @@ func TestNetworkLatency(t *testing.T) {
 		t.Fatalf("round trip took %v, want at least %v", rtt, 2*d)
 	}
 }
+
+func TestNetworkCrashDuringFlight(t *testing.T) {
+	net, hs := newTestNetwork(2)
+	net.SetLatency(50 * time.Millisecond)
+
+	errc := make(chan error, 1)
+	go func() {
+		_, err := net.Transport(0).RequestVote(context.Background(), 1, &RequestVoteArgs{Term: 1})
+		errc <- err
+	}()
+	time.Sleep(10 * time.Millisecond) // the request is now in flight
+	net.Register(1, nil)
+
+	if err := <-errc; err == nil {
+		t.Fatal("call to a node that crashed mid-flight succeeded")
+	}
+	if n := hs[1].votes.Load(); n != 0 {
+		t.Fatalf("crashed node handled %d requests", n)
+	}
+}
+
+// blockingHandler holds every RequestVote until release is closed.
+type blockingHandler struct {
+	echoHandler
+	started chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingHandler) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
+	close(h.started)
+	<-h.release
+	return h.echoHandler.HandleRequestVote(args)
+}
+
+func TestNetworkUnregisterWaitsForHandler(t *testing.T) {
+	net := NewNetwork(2)
+	h := &blockingHandler{started: make(chan struct{}), release: make(chan struct{})}
+	net.Register(1, h)
+	go net.Transport(0).RequestVote(context.Background(), 1, &RequestVoteArgs{Term: 1})
+	<-h.started
+
+	unregistered := make(chan struct{})
+	go func() {
+		net.Register(1, nil)
+		close(unregistered)
+	}()
+	select {
+	case <-unregistered:
+		t.Fatal("Register(nil) returned while a handler was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(h.release)
+	select {
+	case <-unregistered:
+	case <-time.After(time.Second):
+		t.Fatal("Register(nil) did not return after the handler finished")
+	}
+}
+
+func TestNetworkReordering(t *testing.T) {
+	net, _ := newTestNetwork(2)
+	net.SetReordering(true)
+
+	const calls = 200
+	slow := atomic.Int64{}
+	done := make(chan struct{}, calls)
+	for range calls {
+		go func() {
+			start := time.Now()
+			if _, err := net.Transport(0).RequestVote(context.Background(), 1, &RequestVoteArgs{}); err == nil &&
+				time.Since(start) >= reorderMinDelay {
+				slow.Add(1)
+			}
+			done <- struct{}{}
+		}()
+	}
+	for range calls {
+		<-done
+	}
+	// Each call is held back with probability 1 - (1-0.3)^2 = 0.51 (request
+	// or reply); allow generous slack either side.
+	if got := slow.Load(); got < calls/4 || got > calls*3/4 {
+		t.Fatalf("%d of %d calls held back, want about half", got, calls)
+	}
+}
