@@ -34,7 +34,7 @@ func TestInitialElection(t *testing.T) {
 // directly.
 func newIdleNode(t *testing.T) *Raft {
 	t.Helper()
-	rf := New(0, 3, nil, Config{})
+	rf := New(0, 3, nil, Config{}, nil)
 	rf.Stop()
 	return rf
 }

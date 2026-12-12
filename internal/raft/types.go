@@ -48,3 +48,12 @@ type AppendEntriesReply struct {
 	XIndex uint64 // index of the follower's first entry with term XTerm
 	XLen   uint64 // index just past the follower's last entry
 }
+
+// ApplyMsg delivers one committed entry to the state machine. Entries arrive
+// in log order with no gaps, each exactly once per node lifetime. A nil
+// Command is a leader's no-op and has nothing to apply.
+type ApplyMsg struct {
+	Index   uint64
+	Term    uint64
+	Command []byte
+}

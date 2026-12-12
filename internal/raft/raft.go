@@ -95,8 +95,12 @@ type Raft struct {
 
 	// commitIndex is the highest log index known to be committed. A leader
 	// advances it by counting replicas; a follower learns it from the
-	// leader's LeaderCommit.
+	// leader's LeaderCommit. lastApplied is the highest index handed to
+	// applyCh. applyCond, on mu, wakes the applier when commitIndex moves.
 	commitIndex uint64
+	lastApplied uint64
+	applyCh     chan<- ApplyMsg
+	applyCond   *sync.Cond
 
 	// Leader state (Figure 2), reinitialized on every election win. Both
 	// are indexed by node id; the leader's own slot in matchIndex tracks its
@@ -105,9 +109,12 @@ type Raft struct {
 	matchIndex []uint64 // highest index known to be replicated on each node
 }
 
-// New starts node me of an n-node cluster, sending RPCs through t. The node
-// starts as a follower in term 0 and runs until Stop.
-func New(me, n int, t Transport, cfg Config) *Raft {
+// New starts node me of an n-node cluster, sending RPCs through t and
+// delivering committed entries on applyCh. The node starts as a follower in
+// term 0 and runs until Stop. The caller must keep receiving from applyCh:
+// while a send blocks, later entries wait, though the node itself keeps
+// running.
+func New(me, n int, t Transport, cfg Config, applyCh chan<- ApplyMsg) *Raft {
 	ctx, cancel := context.WithCancel(context.Background())
 	rf := &Raft{
 		me:        me,
@@ -121,23 +128,63 @@ func New(me, n int, t Transport, cfg Config) *Raft {
 		state:     Follower,
 		leaderID:  none,
 
+		applyCh:    applyCh,
 		nextIndex:  make([]uint64, n),
 		matchIndex: make([]uint64, n),
 	}
+	rf.applyCond = sync.NewCond(&rf.mu)
 	rf.mu.Lock()
 	rf.resetElectionTimer()
 	rf.mu.Unlock()
 
 	rf.wg.Go(rf.ticker)
+	rf.wg.Go(rf.applier)
 	return rf
 }
 
 // Stop shuts the node down and waits for its goroutines to exit. RPC
 // handlers may still be called afterwards; the caller should detach the node
-// from its transport first.
+// from its transport first. applyCh is not closed.
 func (rf *Raft) Stop() {
 	rf.cancel()
+	// Wake the applier so it sees the cancellation. Taking mu ensures it is
+	// either already waiting or will check ctx before it next waits.
+	rf.mu.Lock()
+	rf.applyCond.Broadcast()
+	rf.mu.Unlock()
 	rf.wg.Wait()
+}
+
+// applier sends each newly committed entry to applyCh, in order, until the
+// node stops. It sends without holding mu, so the receiver may call back
+// into the node (Start, State) without deadlocking.
+func (rf *Raft) applier() {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	for {
+		for rf.lastApplied >= rf.commitIndex && rf.ctx.Err() == nil {
+			rf.applyCond.Wait()
+		}
+		if rf.ctx.Err() != nil {
+			return
+		}
+		msgs := make([]ApplyMsg, 0, rf.commitIndex-rf.lastApplied)
+		for _, e := range rf.log[rf.lastApplied+1 : rf.commitIndex+1] {
+			msgs = append(msgs, ApplyMsg(e))
+		}
+		rf.mu.Unlock()
+		for _, m := range msgs {
+			select {
+			case rf.applyCh <- m:
+			case <-rf.ctx.Done():
+				rf.mu.Lock()
+				return
+			}
+		}
+		rf.mu.Lock()
+		// Only the applier moves lastApplied, so nothing raced with it.
+		rf.lastApplied = msgs[len(msgs)-1].Index
+	}
 }
 
 // State returns the node's current term and whether it believes it is the
@@ -202,6 +249,7 @@ func (rf *Raft) advanceCommitIndex() {
 		}
 		if count > rf.n/2 {
 			rf.commitIndex = n
+			rf.applyCond.Signal()
 			rf.logf("commits through %d", n)
 			return
 		}
@@ -517,7 +565,10 @@ func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 	// the leader; anything after them may be left over from an older leader.
 	if args.LeaderCommit > rf.commitIndex {
 		lastNew := args.PrevLogIndex + uint64(len(args.Entries))
-		rf.commitIndex = max(rf.commitIndex, min(args.LeaderCommit, lastNew))
+		if commit := min(args.LeaderCommit, lastNew); commit > rf.commitIndex {
+			rf.commitIndex = commit
+			rf.applyCond.Signal()
+		}
 	}
 	reply.Success = true
 	return reply
