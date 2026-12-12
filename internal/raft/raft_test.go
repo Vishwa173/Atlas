@@ -34,7 +34,16 @@ func TestInitialElection(t *testing.T) {
 // directly.
 func newIdleNode(t *testing.T) *Raft {
 	t.Helper()
-	rf := New(0, 3, nil, Config{}, nil)
+	return newIdleNodeFrom(t, NewMemPersister())
+}
+
+// newIdleNodeFrom is newIdleNode starting from the state saved in p.
+func newIdleNodeFrom(t *testing.T, p Persister) *Raft {
+	t.Helper()
+	rf, err := New(0, 3, nil, p, Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rf.Stop()
 	return rf
 }

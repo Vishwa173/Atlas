@@ -84,10 +84,12 @@ type Raft struct {
 
 	mu sync.Mutex
 
-	// Persistent state (Figure 2). Not yet written to disk.
+	// Persistent state (Figure 2). Every change is saved through persister
+	// before the node acts on it or replies to a peer.
 	currentTerm uint64
 	votedFor    int
 	log         []Entry // log[0] is a sentinel with Index 0 and Term 0
+	persister   Persister
 
 	state            State
 	leaderID         int
@@ -109,24 +111,32 @@ type Raft struct {
 	matchIndex []uint64 // highest index known to be replicated on each node
 }
 
-// New starts node me of an n-node cluster, sending RPCs through t and
-// delivering committed entries on applyCh. The node starts as a follower in
-// term 0 and runs until Stop. The caller must keep receiving from applyCh:
-// while a send blocks, later entries wait, though the node itself keeps
-// running.
-func New(me, n int, t Transport, cfg Config, applyCh chan<- ApplyMsg) *Raft {
+// New starts node me of an n-node cluster, sending RPCs through t, keeping
+// its term, vote and log in p, and delivering committed entries on applyCh.
+// The node resumes from whatever p holds; a node that never saved anything
+// starts as a follower in term 0. It runs until Stop. The caller must keep
+// receiving from applyCh: while a send blocks, later entries wait, though
+// the node itself keeps running. Committed entries are delivered again
+// from index 1 after a restart.
+func New(me, n int, t Transport, p Persister, cfg Config, applyCh chan<- ApplyMsg) (*Raft, error) {
+	saved, entries, err := p.Load()
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	rf := &Raft{
-		me:        me,
-		n:         n,
-		transport: t,
-		cfg:       cfg.withDefaults(),
-		ctx:       ctx,
-		cancel:    cancel,
-		votedFor:  none,
-		log:       []Entry{{}},
-		state:     Follower,
-		leaderID:  none,
+		me:          me,
+		n:           n,
+		transport:   t,
+		cfg:         cfg.withDefaults(),
+		ctx:         ctx,
+		cancel:      cancel,
+		currentTerm: saved.Term,
+		votedFor:    saved.VotedFor,
+		log:         entries,
+		persister:   p,
+		state:       Follower,
+		leaderID:    none,
 
 		applyCh:    applyCh,
 		nextIndex:  make([]uint64, n),
@@ -139,7 +149,22 @@ func New(me, n int, t Transport, cfg Config, applyCh chan<- ApplyMsg) *Raft {
 
 	rf.wg.Go(rf.ticker)
 	rf.wg.Go(rf.applier)
-	return rf
+	return rf, nil
+}
+
+// persist saves u and returns only once it is durable. A node that cannot
+// save its state must not keep running: it could forget a vote or lose
+// entries it acknowledged, so persist panics rather than continue.
+// Caller holds mu.
+func (rf *Raft) persist(u Update) {
+	if err := rf.persister.Save(u); err != nil {
+		log.Panicf("raft: node %d: cannot persist state: %v", rf.me, err)
+	}
+}
+
+// persistState saves the current term and vote. Caller holds mu.
+func (rf *Raft) persistState() {
+	rf.persist(Update{State: &HardState{Term: rf.currentTerm, VotedFor: rf.votedFor}})
 }
 
 // Stop shuts the node down and waits for its goroutines to exit. RPC
@@ -220,6 +245,7 @@ func (rf *Raft) appendEntry(command []byte) Entry {
 		Term:    rf.currentTerm,
 		Command: command,
 	}
+	rf.persist(Update{Entries: []Entry{e}})
 	rf.log = append(rf.log, e)
 	rf.matchIndex[rf.me] = e.Index
 	rf.logf("appends entry %d", e.Index)
@@ -293,6 +319,7 @@ func (rf *Raft) startElection() {
 	rf.state = Candidate
 	rf.currentTerm++
 	rf.votedFor = rf.me
+	rf.persistState()
 	rf.leaderID = none
 	rf.resetElectionTimer()
 	rf.logf("starts election")
@@ -376,6 +403,7 @@ func (rf *Raft) stepDown(term uint64) {
 	if term > rf.currentTerm {
 		rf.currentTerm = term
 		rf.votedFor = none
+		rf.persistState()
 		rf.leaderID = none
 	}
 	if rf.state == Leader {
@@ -515,6 +543,7 @@ func (rf *Raft) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	}
 	if (rf.votedFor == none || rf.votedFor == args.CandidateID) && rf.candidateUpToDate(args) {
 		rf.votedFor = args.CandidateID
+		rf.persistState()
 		rf.resetElectionTimer()
 		reply.VoteGranted = true
 		rf.logf("votes for %d", args.CandidateID)
@@ -606,6 +635,8 @@ func (rf *Raft) appendFromLeader(entries []Entry) {
 			}
 			rf.log = rf.log[:e.Index]
 		}
+		// One record replaces any cut entries and adds the new ones.
+		rf.persist(Update{Entries: entries[i:]})
 		rf.log = append(rf.log, entries[i:]...)
 		rf.logf("log now ends at %d", rf.lastEntry().Index)
 		return

@@ -11,7 +11,10 @@ import (
 func newSoloNode(t *testing.T, applyCh chan ApplyMsg) *Raft {
 	t.Helper()
 	net := NewNetwork(1)
-	rf := New(0, 1, net.Transport(0), testConfig, applyCh)
+	rf, err := New(0, 1, net.Transport(0), NewMemPersister(), testConfig, applyCh)
+	if err != nil {
+		t.Fatal(err)
+	}
 	net.Register(0, rf)
 	t.Cleanup(rf.Stop)
 	deadline := time.Now().Add(checkTimeout)
@@ -83,7 +86,10 @@ func TestApplierCallsBackIntoNode(t *testing.T) {
 func TestStopWithBlockedApply(t *testing.T) {
 	applyCh := make(chan ApplyMsg) // nobody receives
 	net := NewNetwork(1)
-	rf := New(0, 1, net.Transport(0), testConfig, applyCh)
+	rf, err := New(0, 1, net.Transport(0), NewMemPersister(), testConfig, applyCh)
+	if err != nil {
+		t.Fatal(err)
+	}
 	net.Register(0, rf)
 	time.Sleep(testConfig.ElectionTimeoutMax + 2*pollInterval)
 	rf.Start([]byte("x"))
