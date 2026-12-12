@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"bytes"
 	"testing"
 	"time"
 )
@@ -143,4 +144,60 @@ func (c *cluster) checkNewLeader(oldTerm uint64) int {
 	}
 	c.t.Fatalf("no leader elected after term %d", oldTerm)
 	return none
+}
+
+// nCommitted returns how many nodes have committed index and the command
+// there. It fails if two nodes committed different entries at index.
+func (c *cluster) nCommitted(index uint64) (int, []byte) {
+	c.t.Helper()
+	count := 0
+	var want *Entry
+	for i, rf := range c.nodes {
+		rf.mu.Lock()
+		if rf.commitIndex >= index {
+			e := rf.log[index]
+			if want != nil && (e.Term != want.Term || !bytes.Equal(e.Command, want.Command)) {
+				rf.mu.Unlock()
+				c.t.Fatalf("committed entries at index %d differ: node %d has %+v, another has %+v", index, i, e, *want)
+			}
+			want = &e
+			count++
+		}
+		rf.mu.Unlock()
+	}
+	if want == nil {
+		return 0, nil
+	}
+	return count, want.Command
+}
+
+// one submits cmd to whichever connected node is leader and waits until at
+// least want nodes have committed it, retrying with another leader if the
+// entry is lost. It returns the entry's index.
+func (c *cluster) one(cmd []byte, want int) uint64 {
+	c.t.Helper()
+	deadline := time.Now().Add(2 * checkTimeout)
+	for start := 0; time.Now().Before(deadline); start++ {
+		for k := range c.nodes {
+			i := (start + k) % len(c.nodes)
+			if !c.connected[i] {
+				continue
+			}
+			index, _, isLeader := c.nodes[i].Start(cmd)
+			if !isLeader {
+				continue
+			}
+			for wait := time.Now().Add(2 * time.Second); time.Now().Before(wait); {
+				n, got := c.nCommitted(index)
+				if n >= want && bytes.Equal(got, cmd) {
+					return index
+				}
+				time.Sleep(pollInterval)
+			}
+			break
+		}
+		time.Sleep(testConfig.HeartbeatInterval)
+	}
+	c.t.Fatalf("command %q not committed on %d nodes", cmd, want)
+	return 0
 }

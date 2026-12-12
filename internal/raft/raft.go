@@ -5,6 +5,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -91,6 +92,17 @@ type Raft struct {
 	state            State
 	leaderID         int
 	electionDeadline time.Time
+
+	// commitIndex is the highest log index known to be committed. A leader
+	// advances it by counting replicas; a follower learns it from the
+	// leader's LeaderCommit.
+	commitIndex uint64
+
+	// Leader state (Figure 2), reinitialized on every election win. Both
+	// are indexed by node id; the leader's own slot in matchIndex tracks its
+	// last log index so it counts itself toward a majority.
+	nextIndex  []uint64 // index of the next entry to send to each node
+	matchIndex []uint64 // highest index known to be replicated on each node
 }
 
 // New starts node me of an n-node cluster, sending RPCs through t. The node
@@ -108,6 +120,9 @@ func New(me, n int, t Transport, cfg Config) *Raft {
 		log:       []Entry{{}},
 		state:     Follower,
 		leaderID:  none,
+
+		nextIndex:  make([]uint64, n),
+		matchIndex: make([]uint64, n),
 	}
 	rf.mu.Lock()
 	rf.resetElectionTimer()
@@ -131,6 +146,66 @@ func (rf *Raft) State() (term uint64, isLeader bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	return rf.currentTerm, rf.state == Leader
+}
+
+// Start proposes command for the replicated log. If the node is the leader
+// it appends the command to its own log and returns the entry's index and
+// term; otherwise it returns isLeader false and does nothing. Start returns
+// at once: the entry is not yet committed and may still be lost if the node
+// loses leadership. The caller learns it committed only when the entry at
+// index with the same term is applied.
+func (rf *Raft) Start(command []byte) (index, term uint64, isLeader bool) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if rf.state != Leader {
+		return 0, rf.currentTerm, false
+	}
+	e := rf.appendEntry(append([]byte(nil), command...))
+	return e.Index, e.Term, true
+}
+
+// appendEntry appends command to the leader's log in the current term and
+// returns the new entry. Caller holds mu and is leader.
+func (rf *Raft) appendEntry(command []byte) Entry {
+	e := Entry{
+		Index:   rf.lastEntry().Index + 1,
+		Term:    rf.currentTerm,
+		Command: command,
+	}
+	rf.log = append(rf.log, e)
+	rf.matchIndex[rf.me] = e.Index
+	rf.logf("appends entry %d", e.Index)
+	rf.advanceCommitIndex() // a one-node cluster is its own majority
+	return e
+}
+
+// advanceCommitIndex moves the leader's commitIndex to the highest index N
+// that a majority of nodes hold and whose entry is from the current term
+// (Figure 2, Rules for Servers). Entries from earlier terms are never
+// committed by counting replicas: an old entry on a majority can still be
+// overwritten by a later leader (Raft §5.4.2, Figure 8). They commit along
+// with the first current-term entry after them. Caller holds mu and is
+// leader.
+func (rf *Raft) advanceCommitIndex() {
+	for n := rf.lastEntry().Index; n > rf.commitIndex; n-- {
+		// Terms never decrease along a log, so every entry below this one
+		// is from an earlier term too.
+		if rf.log[n].Term != rf.currentTerm {
+			return
+		}
+		count := 0
+		for _, m := range rf.matchIndex {
+			if m >= n {
+				count++
+			}
+		}
+		if count > rf.n/2 {
+			rf.commitIndex = n
+			rf.logf("commits through %d", n)
+			return
+		}
+	}
 }
 
 // ticker starts an election whenever a non-leader's election deadline
@@ -216,15 +291,29 @@ func (rf *Raft) startElection() {
 	}
 }
 
-// becomeLeader takes leadership of the current term and starts sending
-// heartbeats. Caller holds mu.
+// becomeLeader takes leadership of the current term and starts
+// replicating its log. Caller holds mu.
 func (rf *Raft) becomeLeader() {
 	rf.state = Leader
 	rf.leaderID = rf.me
 	rf.logf("becomes leader")
 
+	// Assume every follower already matches the leader's log; the first
+	// AppendEntries that fails its consistency check walks nextIndex back.
+	// matchIndex starts at 0 because nothing is known to be replicated yet.
+	next := rf.lastEntry().Index + 1
+	for i := range rf.n {
+		rf.nextIndex[i] = next
+		rf.matchIndex[i] = 0
+	}
+
+	// A leader may commit only entries from its own term (Raft §5.4.2), so
+	// it appends an empty one at once: when that commits, every earlier
+	// entry commits with it, without waiting for a client command.
+	rf.appendEntry(nil)
+
 	term := rf.currentTerm
-	rf.wg.Go(func() { rf.heartbeatLoop(term) })
+	rf.wg.Go(func() { rf.replicateLoop(term) })
 }
 
 // stepDown returns to follower. A higher term also clears the vote, since
@@ -250,10 +339,12 @@ func (rf *Raft) stepDown(term uint64) {
 	rf.state = Follower
 }
 
-// heartbeatLoop sends an empty AppendEntries to every peer each
-// HeartbeatInterval while the node is leader of term. Heartbeats assert
-// leadership so followers do not start elections (Raft §5.2).
-func (rf *Raft) heartbeatLoop(term uint64) {
+// replicateLoop sends AppendEntries to every peer each HeartbeatInterval
+// while the node is leader of term. Each message carries the entries that
+// peer is missing, or none if it is caught up, in which case it is just a
+// heartbeat asserting leadership so the peer does not start an election
+// (Raft §5.2–5.3).
+func (rf *Raft) replicateLoop(term uint64) {
 	t := time.NewTicker(rf.cfg.HeartbeatInterval)
 	defer t.Stop()
 	for {
@@ -262,16 +353,10 @@ func (rf *Raft) heartbeatLoop(term uint64) {
 			rf.mu.Unlock()
 			return
 		}
-		last := rf.lastEntry()
-		args := AppendEntriesArgs{
-			Term:         term,
-			LeaderID:     rf.me,
-			PrevLogIndex: last.Index,
-			PrevLogTerm:  last.Term,
-		}
 		for peer := range rf.n {
 			if peer != rf.me {
-				rf.wg.Go(func() { rf.sendHeartbeat(peer, &args) })
+				args := rf.appendEntriesArgs(peer)
+				rf.wg.Go(func() { rf.sendAppendEntries(peer, args) })
 			}
 		}
 		rf.mu.Unlock()
@@ -284,17 +369,59 @@ func (rf *Raft) heartbeatLoop(term uint64) {
 	}
 }
 
-// sendHeartbeat sends one heartbeat and steps down if the follower reports
-// a newer term.
-func (rf *Raft) sendHeartbeat(peer int, args *AppendEntriesArgs) {
+// appendEntriesArgs builds the AppendEntries for peer: every entry from
+// nextIndex[peer] on, anchored at the entry just before them. Entries is a
+// copy, so the message is unaffected by later changes to the log. Caller
+// holds mu and is leader.
+func (rf *Raft) appendEntriesArgs(peer int) *AppendEntriesArgs {
+	prev := rf.log[rf.nextIndex[peer]-1]
+	return &AppendEntriesArgs{
+		Term:         rf.currentTerm,
+		LeaderID:     rf.me,
+		PrevLogIndex: prev.Index,
+		PrevLogTerm:  prev.Term,
+		Entries:      slices.Clone(rf.log[prev.Index+1:]),
+		LeaderCommit: rf.commitIndex,
+	}
+}
+
+// sendAppendEntries sends args to peer and handles the reply.
+func (rf *Raft) sendAppendEntries(peer int, args *AppendEntriesArgs) {
 	reply, err := rf.transport.AppendEntries(rf.ctx, peer, args)
 	if err != nil {
 		return
 	}
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
+	rf.handleAppendEntriesReply(peer, args, reply)
+}
+
+// handleAppendEntriesReply updates the leader's view of peer's log from its
+// answer to args. Replies can arrive late, twice or out of order, so a
+// reply only ever moves matchIndex forward and only moves nextIndex back if
+// nextIndex is still where args left it. Caller holds mu.
+func (rf *Raft) handleAppendEntriesReply(peer int, args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	if reply.Term > rf.currentTerm {
 		rf.stepDown(reply.Term)
+		return
+	}
+	// Ignore replies to messages sent in an earlier term or role.
+	if rf.state != Leader || rf.currentTerm != args.Term {
+		return
+	}
+	if reply.Success {
+		// The peer's log now matches the leader's through the last entry sent.
+		match := args.PrevLogIndex + uint64(len(args.Entries))
+		rf.matchIndex[peer] = max(rf.matchIndex[peer], match)
+		rf.nextIndex[peer] = max(rf.nextIndex[peer], match+1)
+		rf.advanceCommitIndex()
+		return
+	}
+	// The peer has no entry matching PrevLogIndex and PrevLogTerm: step back
+	// one entry and try again next round. PrevLogIndex is at least 1 here,
+	// since every log matches at the sentinel.
+	if rf.nextIndex[peer] == args.PrevLogIndex+1 {
+		rf.nextIndex[peer] = max(args.PrevLogIndex, rf.matchIndex[peer]+1)
 	}
 }
 
@@ -330,9 +457,10 @@ func (rf *Raft) candidateUpToDate(args *RequestVoteArgs) bool {
 	return args.LastLogIndex >= last.Index
 }
 
-// HandleAppendEntries implements the receiver side of AppendEntries. For
-// now it handles heartbeats only; log matching and appending come with log
-// replication.
+// HandleAppendEntries implements the receiver side of AppendEntries
+// (Figure 2). It accepts the entries only if its log holds the entry the
+// leader anchored them to, which keeps every log a prefix-consistent copy
+// of the leader's (Log Matching, Raft §5.3).
 func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -345,12 +473,48 @@ func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 		return reply
 	}
 	// args.Term == currentTerm: the sender is this term's leader. A
-	// candidate in the same term has lost and returns to follower.
+	// candidate in the same term has lost and returns to follower. The timer
+	// is reset even if the log check below fails: the leader is alive.
 	rf.stepDown(args.Term)
 	rf.leaderID = args.LeaderID
 	rf.resetElectionTimer()
+
+	if args.PrevLogIndex > rf.lastEntry().Index || rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		return reply
+	}
+	rf.appendFromLeader(args.Entries)
+
+	// Only entries up to the last one this message covers are known to match
+	// the leader; anything after them may be left over from an older leader.
+	if args.LeaderCommit > rf.commitIndex {
+		lastNew := args.PrevLogIndex + uint64(len(args.Entries))
+		rf.commitIndex = max(rf.commitIndex, min(args.LeaderCommit, lastNew))
+	}
 	reply.Success = true
 	return reply
+}
+
+// appendFromLeader stores entries, which follow an entry the log already
+// matches. An entry the log already holds with the same term is skipped; the
+// first one whose term differs marks a conflict, and the log is cut there
+// before the rest are appended. The log is never cut for any other reason,
+// since a delayed message must not erase entries a later one added.
+// Caller holds mu.
+func (rf *Raft) appendFromLeader(entries []Entry) {
+	for i, e := range entries {
+		if e.Index <= rf.lastEntry().Index {
+			if rf.log[e.Index].Term == e.Term {
+				continue
+			}
+			if e.Index <= rf.commitIndex {
+				log.Panicf("raft: node %d: leader overwrites committed entry %d", rf.me, e.Index)
+			}
+			rf.log = rf.log[:e.Index]
+		}
+		rf.log = append(rf.log, entries[i:]...)
+		rf.logf("log now ends at %d", rf.lastEntry().Index)
+		return
+	}
 }
 
 // lastEntry returns the last log entry, or the sentinel if the log is

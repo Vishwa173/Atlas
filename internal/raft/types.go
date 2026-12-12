@@ -1,7 +1,8 @@
 package raft
 
 // Entry is one slot of the replicated log. Index starts at 1; index 0 is
-// reserved to mean "before the first entry".
+// reserved to mean "before the first entry". A nil Command marks the no-op
+// a leader appends when it is elected; it carries nothing to apply.
 type Entry struct {
 	Index   uint64
 	Term    uint64
