@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"github.com/Vishwa173/Atlas/internal/wal"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -161,7 +162,7 @@ func TestReplayManifest(t *testing.T) {
 	torn.setNextFileNum(9)
 
 	writeManifest(t, path, first, flush)
-	rec := encodeRecord(recFull, torn.encode())
+	rec := wal.Encode(torn.encode())
 	appendRaw(t, path, rec[:len(rec)-1])
 
 	st, err := replayManifest(path)

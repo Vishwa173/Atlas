@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"github.com/Vishwa173/Atlas/internal/wal"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -100,7 +101,7 @@ func setCurrent(dir string, num uint64) error {
 	if err := os.Rename(tmp, filepath.Join(dir, currentFileName)); err != nil {
 		return err
 	}
-	return syncDir(dir)
+	return wal.SyncDir(dir)
 }
 
 // readCurrent returns the number of the MANIFEST that CURRENT names. exists

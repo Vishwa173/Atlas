@@ -81,6 +81,7 @@ cmd/
   atlas-server/     node binary (--id, --peers, --data-dir, --listen)
   atlas-cli/        client and load generator
 internal/
+  wal/              checksummed append-only log, shared by storage and raft
   storage/          LSM engine; knows nothing about Raft
   raft/             consensus; entries are opaque []byte
   kv/               glues Raft and storage into the KV service
@@ -90,7 +91,7 @@ bench/              benchmarks
 deploy/             scripts to run a local cluster
 ```
 
-`storage` and `raft` are independent packages, so each can be tested on its own.
+`storage` and `raft` are independent packages (both build on `wal`), so each can be tested on its own.
 
 ## Getting started
 

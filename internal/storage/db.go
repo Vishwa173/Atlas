@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"errors"
 	"fmt"
+	"github.com/Vishwa173/Atlas/internal/wal"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,9 @@ var (
 	// ErrSeqExhausted is returned by Write when a batch would need sequence
 	// numbers beyond maxSeq.
 	ErrSeqExhausted = errors.New("storage: sequence numbers exhausted")
+	// ErrRecordTooLarge is returned by Write when a batch is too large to log
+	// as one record (wal.MaxRecordSize). Nothing is written.
+	ErrRecordTooLarge = wal.ErrRecordTooLarge
 )
 
 // errSeqGap reports a logged batch whose sequence numbers do not directly
@@ -65,7 +69,7 @@ type DB struct {
 	mu   sync.RWMutex
 	cond *sync.Cond // signalled when a flush or compaction finishes; uses mu
 
-	wal    *WAL
+	wal    *wal.Log
 	logNum uint64 // number of wal
 	mem    *MemTable
 
@@ -77,7 +81,7 @@ type DB struct {
 
 	version     *Version
 	tables      map[uint64]*tableFile // open tables by file number
-	manifest    *WAL
+	manifest    *wal.Log
 	nextFileNum uint64
 	seq         uint64 // sequence number of the most recent entry
 
@@ -220,7 +224,7 @@ func (db *DB) recover() error {
 	snap.setLogNum(logNum)
 	snap.setNextFileNum(st.nextFileNum)
 	snap.setLastSeq(seq)
-	if db.manifest, err = OpenWAL(manifestFileName(db.dir, manifestNum)); err != nil {
+	if db.manifest, err = wal.Open(manifestFileName(db.dir, manifestNum)); err != nil {
 		return err
 	}
 	if err := db.manifest.Append(snap.encode(), true); err != nil {
@@ -230,7 +234,7 @@ func (db *DB) recover() error {
 		return err
 	}
 
-	if db.wal, err = OpenWAL(logFileName(db.dir, logNum)); err != nil {
+	if db.wal, err = wal.Open(logFileName(db.dir, logNum)); err != nil {
 		return err
 	}
 	for _, files := range v.levels {
@@ -287,7 +291,7 @@ func checkNoDatabaseFiles(dir string) error {
 // sequence numbers continue from seq, and returns the last sequence number
 // applied.
 func replayLog(path string, mem *MemTable, seq uint64) (uint64, error) {
-	err := ReplayWAL(path, func(payload []byte) error {
+	err := wal.Replay(path, func(payload []byte) error {
 		b, err := decodeBatch(payload)
 		if err != nil {
 			return err
@@ -483,18 +487,18 @@ func (db *DB) makeRoomForWrite() error {
 // The caller must hold db.mu and ensure db.imm is nil.
 func (db *DB) rotateMemTable() error {
 	num := db.nextFileNum
-	wal, err := OpenWAL(logFileName(db.dir, num))
+	log, err := wal.Open(logFileName(db.dir, num))
 	if err != nil {
 		return err
 	}
 	db.nextFileNum++
 	if err := db.wal.Close(); err != nil {
-		wal.Close()
+		log.Close()
 		db.bgErr = err
 		return err
 	}
 	db.imm, db.immLogNum, db.immSeq = db.mem, db.logNum, db.seq
-	db.mem, db.wal, db.logNum = NewMemTable(), wal, num
+	db.mem, db.wal, db.logNum = NewMemTable(), log, num
 	go db.flushImm()
 	return nil
 }
@@ -613,7 +617,7 @@ func writeMemTable(dir string, num uint64, mem *MemTable) (fileMeta, error) {
 	if err != nil {
 		return fileMeta{}, err
 	}
-	if err := syncDir(dir); err != nil {
+	if err := wal.SyncDir(dir); err != nil {
 		os.Remove(out.path)
 		return fileMeta{}, err
 	}

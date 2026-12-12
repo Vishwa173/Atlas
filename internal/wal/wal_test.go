@@ -1,4 +1,4 @@
-package storage
+package wal
 
 import (
 	"bytes"
@@ -45,7 +45,7 @@ func TestEncodeRecordEmptyPayload(t *testing.T) {
 
 func TestAppendWritesRecords(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal.log")
-	l, err := OpenWAL(path)
+	l, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestAppendWritesRecords(t *testing.T) {
 	}
 }
 
-func TestOpenWALAppendsToExistingFile(t *testing.T) {
+func TestOpenAppendsToExistingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal.log")
 	var want []byte
 	for _, p := range []string{"first", "second"} {
@@ -77,7 +77,7 @@ func TestOpenWALAppendsToExistingFile(t *testing.T) {
 }
 
 func TestAppendAfterCloseFails(t *testing.T) {
-	l, err := OpenWAL(filepath.Join(t.TempDir(), "wal.log"))
+	l, err := Open(filepath.Join(t.TempDir(), "wal.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,11 +94,11 @@ func TestAppendAfterCloseFails(t *testing.T) {
 
 func TestAppendRejectsOversizedRecord(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal.log")
-	l, err := OpenWAL(path)
+	l, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Append(make([]byte, maxRecordSize+1), false); err != ErrRecordTooLarge {
+	if err := l.Append(make([]byte, MaxRecordSize+1), false); err != ErrRecordTooLarge {
 		t.Fatalf("Append oversized: err = %v, want ErrRecordTooLarge", err)
 	}
 	if err := l.Append([]byte("after"), false); err != nil {
@@ -175,7 +175,7 @@ func TestReplayReturnsApplyError(t *testing.T) {
 	size := fileSize(t, path)
 
 	errApply := errors.New("apply failed")
-	if err := ReplayWAL(path, func([]byte) error { return errApply }); !errors.Is(err, errApply) {
+	if err := Replay(path, func([]byte) error { return errApply }); !errors.Is(err, errApply) {
 		t.Fatalf("err = %v, want %v", err, errApply)
 	}
 	if got := fileSize(t, path); got != size {
@@ -237,7 +237,7 @@ func TestReplayTornAtEveryOffset(t *testing.T) {
 // writeRecords appends payloads to the WAL at path, creating it if needed.
 func writeRecords(t *testing.T, path string, payloads ...string) {
 	t.Helper()
-	l, err := OpenWAL(path)
+	l, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,11 +251,11 @@ func writeRecords(t *testing.T, path string, payloads ...string) {
 	}
 }
 
-// replay returns the payloads that ReplayWAL passes to apply.
+// replay returns the payloads that Replay passes to apply.
 func replay(t *testing.T, path string) []string {
 	t.Helper()
 	var got []string
-	err := ReplayWAL(path, func(p []byte) error {
+	err := Replay(path, func(p []byte) error {
 		got = append(got, string(p))
 		return nil
 	})

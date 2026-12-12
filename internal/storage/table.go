@@ -10,6 +10,10 @@ import (
 	"slices"
 )
 
+// crcTable is the CRC-32C (Castagnoli) table, which has hardware support on
+// modern CPUs.
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
 // An SSTable file is laid out as:
 //
 //	+--------------+-----+--------------+--------------+-------------+--------+

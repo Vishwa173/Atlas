@@ -1,4 +1,8 @@
-package storage
+// Package wal implements an append-only log of checksummed records. It
+// frames and recovers opaque payloads; what a payload means is up to the
+// caller. The storage engine keeps write batches and MANIFEST edits in it,
+// and Raft keeps its log and vote state.
+package wal
 
 import (
 	"bufio"
@@ -22,30 +26,30 @@ import (
 const (
 	recHeader     = 9        // size of crc + length + type
 	recFull       = 1        // record type: a complete payload
-	maxRecordSize = 32 << 20 // upper bound on payload length (32 MiB)
+	MaxRecordSize = 32 << 20 // upper bound on payload length (32 MiB)
 )
 
 // crcTable is the CRC-32C (Castagnoli) table, which has hardware support on
 // modern CPUs.
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
-var errWALClosed = errors.New("storage: wal closed")
+var errClosed = errors.New("wal: closed")
 
 // ErrRecordTooLarge is returned by Append for a payload longer than the
-// largest record ReplayWAL accepts.
-var ErrRecordTooLarge = errors.New("storage: record too large")
+// largest record Replay accepts.
+var ErrRecordTooLarge = errors.New("wal: record too large")
 
-// WAL is an append-only write-ahead log. It is safe for concurrent use.
-type WAL struct {
+// Log is an append-only write-ahead log. It is safe for concurrent use.
+type Log struct {
 	mu  sync.Mutex
 	f   *os.File
 	w   *bufio.Writer
 	err error // first write, sync or close error; fails every later call
 }
 
-// OpenWAL opens the log at path for appending, creating it if it does not
-// exist. An existing log should be recovered with ReplayWAL first.
-func OpenWAL(path string) (*WAL, error) {
+// Open opens the log at path for appending, creating it if it does not
+// exist. An existing log should be recovered with Replay first.
+func Open(path string) (*Log, error) {
 	_, statErr := os.Stat(path)
 	created := errors.Is(statErr, fs.ErrNotExist)
 
@@ -55,12 +59,12 @@ func OpenWAL(path string) (*WAL, error) {
 	}
 	// A newly created file is durable only once its directory entry is.
 	if created {
-		if err := syncDir(filepath.Dir(path)); err != nil {
+		if err := SyncDir(filepath.Dir(path)); err != nil {
 			f.Close()
 			return nil, err
 		}
 	}
-	return &WAL{f: f, w: bufio.NewWriter(f)}, nil
+	return &Log{f: f, w: bufio.NewWriter(f)}, nil
 }
 
 // Append writes payload as a single record. If sync is true, Append returns
@@ -70,13 +74,13 @@ func OpenWAL(path string) (*WAL, error) {
 // is unknown, and a retried fsync may report success without persisting data,
 // so every later call returns the same error. The exception is
 // ErrRecordTooLarge, which is reported before anything is written.
-func (l *WAL) Append(payload []byte, sync bool) error {
+func (l *Log) Append(payload []byte, sync bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {
 		return l.err
 	}
-	if len(payload) > maxRecordSize {
+	if len(payload) > MaxRecordSize {
 		return ErrRecordTooLarge
 	}
 	if err := l.append(payload, sync); err != nil {
@@ -86,7 +90,7 @@ func (l *WAL) Append(payload []byte, sync bool) error {
 	return nil
 }
 
-func (l *WAL) append(payload []byte, sync bool) error {
+func (l *Log) append(payload []byte, sync bool) error {
 	if _, err := l.w.Write(encodeRecord(recFull, payload)); err != nil {
 		return err
 	}
@@ -100,10 +104,10 @@ func (l *WAL) append(payload []byte, sync bool) error {
 }
 
 // Close flushes and syncs buffered records, then closes the file.
-func (l *WAL) Close() error {
+func (l *Log) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.err == errWALClosed {
+	if l.err == errClosed {
 		return l.err
 	}
 	err := l.w.Flush()
@@ -113,17 +117,17 @@ func (l *WAL) Close() error {
 	if cerr := l.f.Close(); err == nil {
 		err = cerr
 	}
-	l.err = errWALClosed
+	l.err = errClosed
 	return err
 }
 
-// ReplayWAL reads the log at path and calls apply with each record's payload,
+// Replay reads the log at path and calls apply with each record's payload,
 // in order. It stops at the first incomplete or corrupt record, which marks
 // a write interrupted by a crash, and truncates the file there so that new
 // records follow the last valid one. A missing file holds no records.
 //
 // I/O errors other than a short read are returned without modifying the file.
-func ReplayWAL(path string, apply func(payload []byte) error) error {
+func Replay(path string, apply func(payload []byte) error) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -144,7 +148,7 @@ func ReplayWAL(path string, apply func(payload []byte) error) error {
 			return err
 		}
 		n := binary.LittleEndian.Uint32(hdr[4:8])
-		if n > maxRecordSize {
+		if n > MaxRecordSize {
 			break // checked before allocating
 		}
 		body := make([]byte, 1+int(n)) // type + payload, the checksummed bytes
@@ -180,6 +184,12 @@ func ReplayWAL(path string, apply func(payload []byte) error) error {
 	return f.Sync()
 }
 
+// Encode returns payload framed as one record, exactly as Append writes it.
+// It is meant for tests and tools that build or damage log files directly.
+func Encode(payload []byte) []byte {
+	return encodeRecord(recFull, payload)
+}
+
 // encodeRecord returns payload framed with a record header.
 func encodeRecord(kind byte, payload []byte) []byte {
 	buf := make([]byte, recHeader+len(payload))
@@ -195,9 +205,9 @@ func isShortRead(err error) bool {
 	return err == io.EOF || err == io.ErrUnexpectedEOF
 }
 
-// syncDir flushes a directory's entries, making created or renamed files in
+// SyncDir flushes a directory's entries, making created or renamed files in
 // it durable.
-func syncDir(dir string) error {
+func SyncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

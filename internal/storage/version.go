@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"github.com/Vishwa173/Atlas/internal/wal"
 	"os"
 	"slices"
 )
@@ -123,7 +124,7 @@ type manifestState struct {
 }
 
 // replayManifest rebuilds the state recorded in the MANIFEST at path by
-// applying its edits in order. A torn final edit is discarded, as ReplayWAL
+// applying its edits in order. A torn final edit is discarded, as wal.Replay
 // does for any log. The MANIFEST must exist and record the next file number,
 // which every MANIFEST written by this package does in its first edit.
 func replayManifest(path string) (manifestState, error) {
@@ -132,7 +133,7 @@ func replayManifest(path string) (manifestState, error) {
 	}
 	st := manifestState{version: &Version{}}
 	var hasNextFileNum bool
-	err := ReplayWAL(path, func(payload []byte) error {
+	err := wal.Replay(path, func(payload []byte) error {
 		e, err := decodeVersionEdit(payload)
 		if err != nil {
 			return err

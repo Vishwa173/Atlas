@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"github.com/Vishwa173/Atlas/internal/wal"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -62,8 +63,8 @@ func crash(t *testing.T, db *DB) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		db.wal.f.Close()
-		db.manifest.f.Close()
+		db.wal.Close()
+		db.manifest.Close()
 		for _, tf := range db.tables {
 			tf.f.Close()
 		}
@@ -182,7 +183,7 @@ func TestDBReopenWithTornTail(t *testing.T) {
 	var b Batch
 	b.Put([]byte("c"), []byte("3"))
 	b.setSeq(3)
-	rec := encodeRecord(recFull, b.encoded())
+	rec := wal.Encode(b.encoded())
 	f, err := os.OpenFile(liveLog(t, dir), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +359,7 @@ func TestDBTornBatchIsAtomic(t *testing.T) {
 	b.Put([]byte("y"), []byte("2"))
 	b.Delete([]byte("keep"))
 	b.setSeq(2)
-	rec := encodeRecord(recFull, b.encoded())
+	rec := wal.Encode(b.encoded())
 	f, err := os.OpenFile(liveLog(t, dir), os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -380,7 +381,7 @@ func TestDBRejectsOversizedBatch(t *testing.T) {
 	db.Put([]byte("before"), []byte("1"))
 
 	var b Batch
-	b.Put([]byte("huge"), make([]byte, maxRecordSize))
+	b.Put([]byte("huge"), make([]byte, wal.MaxRecordSize))
 	if err := db.Write(&b); err != ErrRecordTooLarge {
 		t.Fatalf("Write(oversized): err = %v, want ErrRecordTooLarge", err)
 	}
@@ -403,7 +404,7 @@ func TestDBRejectsSeqGap(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	l, err := OpenWAL(logFileName(dir, db.nextFileNum))
+	l, err := wal.Open(logFileName(dir, db.nextFileNum))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"github.com/Vishwa173/Atlas/internal/wal"
 	"os"
 	"slices"
 )
@@ -385,7 +386,7 @@ func (db *DB) writeCompaction(c *compaction) (outputs []compactionOutput, err er
 			return nil, err
 		}
 	}
-	if err := syncDir(db.dir); err != nil {
+	if err := wal.SyncDir(db.dir); err != nil {
 		return nil, err
 	}
 	return outputs, nil
