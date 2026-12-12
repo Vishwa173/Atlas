@@ -329,12 +329,18 @@ func TestHandleAppendEntriesReply(t *testing.T) {
 			reply: AppendEntriesReply{Term: 2, Success: true}, wantNext: 6, wantMatch: 5},
 		{name: "late success never moves backwards", next: 6, match: 5, argsTerm: 2, prev: 1, sent: 1,
 			reply: AppendEntriesReply{Term: 2, Success: true}, wantNext: 6, wantMatch: 5},
-		{name: "failure steps back one", next: 6, argsTerm: 2, prev: 5,
-			reply: AppendEntriesReply{Term: 2}, wantNext: 5},
-		{name: "duplicate failure steps back once", next: 5, argsTerm: 2, prev: 5,
-			reply: AppendEntriesReply{Term: 2}, wantNext: 5},
+		{name: "short follower resumes at its end", next: 6, argsTerm: 2, prev: 5,
+			reply: AppendEntriesReply{Term: 2, XLen: 3}, wantNext: 3},
+		{name: "unknown term resumes at its start", next: 6, argsTerm: 2, prev: 5,
+			reply: AppendEntriesReply{Term: 2, XTerm: 9, XIndex: 4, XLen: 6}, wantNext: 4},
+		{name: "known term resumes after leader's last", next: 6, argsTerm: 2, prev: 5,
+			reply: AppendEntriesReply{Term: 2, XTerm: 1, XIndex: 1, XLen: 6}, wantNext: 2},
+		{name: "hint never moves forward", next: 4, argsTerm: 2, prev: 3,
+			reply: AppendEntriesReply{Term: 2, XLen: 9}, wantNext: 3},
+		{name: "duplicate failure ignored", next: 3, argsTerm: 2, prev: 5,
+			reply: AppendEntriesReply{Term: 2, XLen: 1}, wantNext: 3},
 		{name: "failure never goes below match", next: 4, match: 3, argsTerm: 2, prev: 3,
-			reply: AppendEntriesReply{Term: 2}, wantNext: 4, wantMatch: 3},
+			reply: AppendEntriesReply{Term: 2, XLen: 1}, wantNext: 4, wantMatch: 3},
 		{name: "reply from older term ignored", next: 6, argsTerm: 1, prev: 0, sent: 5,
 			reply: AppendEntriesReply{Term: 2, Success: true}, wantNext: 6},
 		{name: "higher term steps down", next: 6, argsTerm: 2, prev: 5,
@@ -484,6 +490,89 @@ func TestAdvanceCommitIndex(t *testing.T) {
 
 			if rf.commitIndex != tc.want {
 				t.Fatalf("commitIndex = %d, want %d", rf.commitIndex, tc.want)
+			}
+		})
+	}
+}
+
+func TestConflictHint(t *testing.T) {
+	cases := []struct {
+		name                       string
+		log                        []uint64
+		prevIndex, prevTerm        uint64
+		wantXTerm, wantXIndex, len uint64
+	}{
+		{name: "log too short", log: []uint64{1, 1}, prevIndex: 5, prevTerm: 1, len: 3},
+		{name: "term differs mid-term", log: []uint64{1, 1, 2, 2, 2}, prevIndex: 4, prevTerm: 3,
+			wantXTerm: 2, wantXIndex: 3, len: 6},
+		{name: "term differs at its first entry", log: []uint64{1, 3}, prevIndex: 2, prevTerm: 2,
+			wantXTerm: 3, wantXIndex: 2, len: 3},
+		{name: "term starts at index 1", log: []uint64{2, 2, 2}, prevIndex: 3, prevTerm: 3,
+			wantXTerm: 2, wantXIndex: 1, len: 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rf := newIdleNode(t)
+			rf.currentTerm = 3
+			rf.log = logOf(tc.log...)
+
+			reply := rf.HandleAppendEntries(&AppendEntriesArgs{Term: 3, LeaderID: 1, PrevLogIndex: tc.prevIndex, PrevLogTerm: tc.prevTerm})
+
+			if reply.Success || reply.XTerm != tc.wantXTerm || reply.XIndex != tc.wantXIndex || reply.XLen != tc.len {
+				t.Fatalf("reply = %+v, want failure with XTerm %d XIndex %d XLen %d",
+					reply, tc.wantXTerm, tc.wantXIndex, tc.len)
+			}
+		})
+	}
+}
+
+// TestFastBackup runs the leader and follower sides against each other until
+// the follower's log matches, and checks how many rejections that took: one
+// per kind of divergence (too short, then each conflicting term the leader
+// cannot skip in one step), never one per entry.
+func TestFastBackup(t *testing.T) {
+	cases := []struct {
+		name          string
+		leader        []uint64
+		follower      []uint64
+		wantRejection int
+	}{
+		{name: "leader lacks follower's term", leader: []uint64{4, 6, 6, 6}, follower: []uint64{4, 5, 5}, wantRejection: 2},
+		{name: "leader has follower's term", leader: []uint64{4, 4, 4, 6, 6}, follower: []uint64{4, 4, 4, 4}, wantRejection: 2},
+		{name: "same length, leader lacks term", leader: []uint64{4, 6, 6}, follower: []uint64{4, 5, 5}, wantRejection: 1},
+		{name: "same length, leader has term", leader: []uint64{4, 4, 4, 6}, follower: []uint64{4, 4, 4, 4}, wantRejection: 1},
+		{name: "follower too short", leader: []uint64{4, 6, 6, 6}, follower: []uint64{4}, wantRejection: 1},
+		{name: "empty follower", leader: []uint64{1, 1, 2}, wantRejection: 1},
+		{name: "several stale terms", leader: []uint64{1, 1, 7, 7, 7},
+			follower: []uint64{1, 1, 2, 2, 3, 3, 4, 4, 5, 6}, wantRejection: 2},
+		{name: "1000 entries behind", leader: slices.Repeat([]uint64{1}, 1000), follower: []uint64{1}, wantRejection: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			term := slices.Max(tc.leader)
+			leader := newIdleNode(t)
+			leader.state, leader.currentTerm, leader.log = Leader, term, logOf(tc.leader...)
+			leader.nextIndex[1] = leader.lastEntry().Index + 1
+			follower := newIdleNode(t)
+			follower.currentTerm, follower.log = term, logOf(tc.follower...)
+
+			rejections := 0
+			for {
+				args := leader.appendEntriesArgs(1)
+				reply := follower.HandleAppendEntries(args)
+				leader.handleAppendEntriesReply(1, args, reply)
+				if reply.Success {
+					break
+				}
+				if rejections++; rejections > len(tc.leader)+1 {
+					t.Fatalf("no match after %d rejections", rejections)
+				}
+			}
+			if got, want := termsOf(follower.log), tc.leader; !slices.Equal(got, want) {
+				t.Fatalf("follower log terms = %v, want %v", got, want)
+			}
+			if rejections != tc.wantRejection {
+				t.Fatalf("took %d rejections, want %d", rejections, tc.wantRejection)
 			}
 		})
 	}

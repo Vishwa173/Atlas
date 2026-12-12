@@ -36,7 +36,15 @@ type AppendEntriesArgs struct {
 }
 
 // AppendEntriesReply is a follower's answer to AppendEntriesArgs.
+//
+// When Success is false because the log check failed, the X fields tell the
+// leader where the follower's log diverges, so it can skip back a whole term
+// at a time instead of one entry per round.
 type AppendEntriesReply struct {
 	Term    uint64 // responder's current term, for the leader to update itself
 	Success bool   // true if the follower held an entry matching PrevLogIndex and PrevLogTerm
+
+	XTerm  uint64 // term of the follower's entry at PrevLogIndex; 0 if its log is too short
+	XIndex uint64 // index of the follower's first entry with term XTerm
+	XLen   uint64 // index just past the follower's last entry
 }

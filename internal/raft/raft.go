@@ -417,12 +417,40 @@ func (rf *Raft) handleAppendEntriesReply(peer int, args *AppendEntriesArgs, repl
 		rf.advanceCommitIndex()
 		return
 	}
-	// The peer has no entry matching PrevLogIndex and PrevLogTerm: step back
-	// one entry and try again next round. PrevLogIndex is at least 1 here,
-	// since every log matches at the sentinel.
+	// The peer has no entry matching PrevLogIndex and PrevLogTerm. Unless an
+	// earlier reply already moved nextIndex, jump back using its hint.
 	if rf.nextIndex[peer] == args.PrevLogIndex+1 {
-		rf.nextIndex[peer] = max(args.PrevLogIndex, rf.matchIndex[peer]+1)
+		rf.nextIndex[peer] = rf.backupIndex(args.PrevLogIndex, reply)
+		rf.nextIndex[peer] = max(rf.nextIndex[peer], rf.matchIndex[peer]+1)
 	}
+}
+
+// backupIndex returns the next index to try for a follower that rejected an
+// AppendEntries anchored at prevIndex, from the hint in its reply:
+//
+//   - Its log is too short (XTerm 0): resume just past its last entry.
+//   - The leader holds entries of XTerm: resume after the leader's last one.
+//     Both logs agree up to some entry of that term, so only the entries
+//     after it need checking.
+//   - The leader holds no entry of XTerm: every follower entry of that term
+//     conflicts, so resume at the first of them.
+//
+// The result is at most prevIndex, so each rejection makes progress.
+// Caller holds mu.
+func (rf *Raft) backupIndex(prevIndex uint64, reply *AppendEntriesReply) uint64 {
+	next := reply.XLen
+	if reply.XTerm != 0 {
+		next = reply.XIndex
+		// Terms never decrease along a log: scan back from prevIndex while
+		// entries are at least XTerm.
+		for i := min(prevIndex, rf.lastEntry().Index); i > 0 && rf.log[i].Term >= reply.XTerm; i-- {
+			if rf.log[i].Term == reply.XTerm {
+				next = i + 1
+				break
+			}
+		}
+	}
+	return max(min(next, prevIndex), 1)
 }
 
 // HandleRequestVote implements the receiver side of RequestVote (Figure 2).
@@ -480,6 +508,7 @@ func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 	rf.resetElectionTimer()
 
 	if args.PrevLogIndex > rf.lastEntry().Index || rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		rf.conflictHint(args.PrevLogIndex, reply)
 		return reply
 	}
 	rf.appendFromLeader(args.Entries)
@@ -492,6 +521,21 @@ func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 	}
 	reply.Success = true
 	return reply
+}
+
+// conflictHint fills in reply's X fields after the log check for prevIndex
+// failed: the term of this node's entry there and where that term starts,
+// or only its log length if it has no entry there. Caller holds mu.
+func (rf *Raft) conflictHint(prevIndex uint64, reply *AppendEntriesReply) {
+	reply.XLen = rf.lastEntry().Index + 1
+	if prevIndex >= reply.XLen {
+		return
+	}
+	reply.XTerm = rf.log[prevIndex].Term
+	reply.XIndex = prevIndex
+	for reply.XIndex > 1 && rf.log[reply.XIndex-1].Term == reply.XTerm {
+		reply.XIndex--
+	}
 }
 
 // appendFromLeader stores entries, which follow an entry the log already
