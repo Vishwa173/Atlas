@@ -113,6 +113,16 @@ func (c *testCluster) connect(i int) {
 	c.net.Connect(i)
 }
 
+// partition splits the servers into groups that cannot reach each other.
+// Clients still reach every running, connected server, on either side.
+func (c *testCluster) partition(groups ...[]int) {
+	c.net.Partition(groups...)
+}
+
+func (c *testCluster) heal() {
+	c.net.Heal()
+}
+
 // setUnreliable makes the network drop and delay messages, between servers
 // and between clients and servers.
 func (c *testCluster) setUnreliable(unreliable bool) {
@@ -120,6 +130,21 @@ func (c *testCluster) setUnreliable(unreliable bool) {
 	c.unreliable = unreliable
 	c.mu.Unlock()
 	c.net.SetReliable(!unreliable)
+}
+
+// currentLeader returns a running node that believes it is the leader, or
+// -1 if none does right now.
+func (c *testCluster) currentLeader() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, s := range c.servers {
+		if c.running[i] {
+			if _, isLeader := s.Raft().State(); isLeader {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // leader waits for a running node other than those in except to believe it

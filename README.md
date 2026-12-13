@@ -88,7 +88,6 @@ internal/
   transport/        gRPC adapters for Raft RPCs and the client API
   node/             assembles one process: storage, Raft, KV server, gRPC
 proto/              gRPC service definitions
-test/               linearizability, crash and partition tests
 bench/              benchmarks
 deploy/             scripts to run a local cluster
 ```
@@ -141,8 +140,16 @@ with status 1 when a key is not found.
 - **Fuzzing:** WAL and SSTable decoders must reject corrupt input without panicking.
 - **Simulated network:** Raft runs over an in-memory transport that drops, delays and
   reorders messages, partitions nodes, and crashes and restarts them.
-- **Linearizability:** client histories recorded under partitions and crashes are
-  checked with Porcupine.
+- **Exactly-once:** clients append unique tokens to shared keys through lost
+  requests, lost replies, partitions and crashes; every token must appear exactly once.
+- **Linearizability:** concurrent clients' operations on shared keys are recorded
+  (input, output, start and end time) while a nemesis splits the cluster (often
+  stranding the leader in the minority), crashes nodes and drops messages. Porcupine
+  then searches for a single order of operations consistent with every result. The
+  checker was validated by planting bugs: serving reads from a deposed leader,
+  acknowledging writes before they commit, and disabling deduplication are all caught.
+
+Tests live next to the code they test (`go test ./...`).
 
 ## Benchmarks
 
@@ -161,7 +168,7 @@ amplification, and log reads vs. ReadIndex will be published here.
 - [x] Raft persistence
 - [x] KV service with client deduplication
 - [x] gRPC transport and multi-process cluster
-- [ ] Linearizability checking under faults
+- [x] Linearizability checking under faults
 - [ ] ReadIndex reads
 - [ ] Benchmarks
 - [ ] Raft snapshots and `InstallSnapshot`

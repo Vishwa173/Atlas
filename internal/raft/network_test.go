@@ -306,3 +306,40 @@ func TestNetworkReordering(t *testing.T) {
 		t.Fatalf("%d of %d calls held back, want about half", got, calls)
 	}
 }
+
+func TestNetworkPartition(t *testing.T) {
+	net, _ := newTestNetwork(5)
+	ctx := context.Background()
+	reaches := func(from, to int) bool {
+		_, err := net.Transport(from).RequestVote(ctx, to, &RequestVoteArgs{})
+		return err == nil
+	}
+	net.Partition([]int{0, 1}, []int{2, 3})
+	for _, c := range []struct {
+		from, to int
+		want     bool
+	}{
+		{0, 1, true}, {1, 0, true}, {2, 3, true},
+		{0, 2, false}, {3, 1, false},
+		{4, 0, false}, {2, 4, false}, // node 4 is in no group
+	} {
+		if got := reaches(c.from, c.to); got != c.want {
+			t.Errorf("%d -> %d delivered = %v, want %v", c.from, c.to, got, c.want)
+		}
+	}
+
+	net.Disconnect(1)
+	if reaches(0, 1) {
+		t.Error("disconnect ignored inside a partition")
+	}
+	net.Connect(1)
+
+	net.Heal()
+	for from := range 5 {
+		for to := range 5 {
+			if from != to && !reaches(from, to) {
+				t.Errorf("%d -> %d not delivered after Heal", from, to)
+			}
+		}
+	}
+}

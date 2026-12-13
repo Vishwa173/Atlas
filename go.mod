@@ -3,6 +3,7 @@ module github.com/Vishwa173/Atlas
 go 1.27.4
 
 require (
+	github.com/anishathalye/porcupine v1.3.1
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )

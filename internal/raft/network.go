@@ -41,6 +41,7 @@ type Network struct {
 	handlers  []Handler  // nil while the node is down
 	inflight  []int      // handler calls running on each node
 	connected []bool
+	group     []int // nodes reach each other only within the same group
 	settings  settings
 	rpcs      atomic.Int64
 }
@@ -72,6 +73,7 @@ func NewNetwork(n int) *Network {
 		handlers:  make([]Handler, n),
 		inflight:  make([]int, n),
 		connected: make([]bool, n),
+		group:     make([]int, n),
 		settings:  settings{reliable: true},
 	}
 	net.idle = sync.NewCond(&net.mu)
@@ -99,7 +101,7 @@ func (net *Network) Register(id int, h Handler) {
 func (net *Network) begin(from, to int, h Handler) bool {
 	net.mu.Lock()
 	defer net.mu.Unlock()
-	if net.handlers[to] != h || !net.connected[from] || !net.connected[to] {
+	if net.handlers[to] != h || !net.reachable(from, to) {
 		return false
 	}
 	net.inflight[to]++
@@ -112,6 +114,36 @@ func (net *Network) end(to int) {
 	defer net.mu.Unlock()
 	net.inflight[to]--
 	net.idle.Broadcast()
+}
+
+// reachable reports whether a message from -> to can be delivered: both
+// ends connected and on the same side of any partition. Caller holds mu.
+func (net *Network) reachable(from, to int) bool {
+	return net.connected[from] && net.connected[to] && net.group[from] == net.group[to]
+}
+
+// Partition splits the network: nodes in the same group reach each other,
+// and no message crosses between groups. A node in no group is cut off from
+// every other node. Partition replaces any earlier partition; Connect and
+// Disconnect apply on top of it.
+func (net *Network) Partition(groups ...[]int) {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	for i := range net.group {
+		net.group[i] = len(groups) + i + 1 // a group of its own
+	}
+	for g, members := range groups {
+		for _, id := range members {
+			net.group[id] = g
+		}
+	}
+}
+
+// Heal removes any partition, so every connected node reaches every other.
+func (net *Network) Heal() {
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	clear(net.group)
 }
 
 // Connect reattaches node id to the network.
@@ -177,7 +209,7 @@ func (net *Network) route(from, to int) (Handler, settings) {
 	net.mu.Lock()
 	defer net.mu.Unlock()
 	var h Handler
-	if to >= 0 && to < len(net.handlers) && net.connected[from] && net.connected[to] {
+	if to >= 0 && to < len(net.handlers) && net.reachable(from, to) {
 		h = net.handlers[to]
 	}
 	return h, net.settings
