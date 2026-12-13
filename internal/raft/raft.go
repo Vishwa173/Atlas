@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"errors"
 	"log"
 	"math/rand/v2"
 	"os"
@@ -235,6 +236,94 @@ func (rf *Raft) Start(command []byte) (index, term uint64, isLeader bool) {
 	}
 	e := rf.appendEntry(append([]byte(nil), command...))
 	return e.Index, e.Term, true
+}
+
+// ErrNotLeader is returned by ReadIndex when the node is not the leader,
+// or could not confirm that it still is.
+var ErrNotLeader = errors.New("raft: not the leader")
+
+// readIndexPoll is how often ReadIndex checks whether a new leader has
+// committed an entry of its own term yet.
+const readIndexPoll = 5 * time.Millisecond
+
+// ReadIndex returns an index at which a linearizable read can be served
+// without adding an entry to the log (Raft dissertation §6.4). Once the
+// state machine has applied every entry through the returned index, its
+// state reflects every write committed before ReadIndex was called, so a
+// local read at that point is linearizable.
+//
+// Only the leader can answer. It first waits until it has committed an entry
+// of its own term, since until then its commitIndex may trail entries an
+// earlier leader committed. It takes its commitIndex as the read index, then
+// confirms it is still the leader by exchanging AppendEntries with a
+// majority in its term: a newer leader cannot have been elected without one
+// of them, so no write can have committed elsewhere after the read index.
+// It returns ErrNotLeader if the node is not leader or loses leadership,
+// and ctx's error if ctx ends first.
+func (rf *Raft) ReadIndex(ctx context.Context) (uint64, error) {
+	rf.mu.Lock()
+	for rf.state == Leader && rf.log[rf.commitIndex].Term != rf.currentTerm {
+		rf.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(readIndexPoll):
+		}
+		rf.mu.Lock()
+	}
+	// Stop cancels ctx before taking mu to wait for goroutines, so checking
+	// it here keeps any started below from racing with that wait.
+	if rf.state != Leader || rf.ctx.Err() != nil {
+		rf.mu.Unlock()
+		return 0, ErrNotLeader
+	}
+	term, readIndex := rf.currentTerm, rf.commitIndex
+
+	// Confirm leadership with a round of AppendEntries, which also
+	// replicates whatever peers are missing. Any reply in our term counts,
+	// even a rejected one: the peer still recognizes this leader.
+	acks := make(chan bool, rf.n)
+	for peer := range rf.n {
+		if peer == rf.me {
+			continue
+		}
+		args := rf.appendEntriesArgs(peer)
+		rf.wg.Go(func() {
+			reply, err := rf.transport.AppendEntries(rf.ctx, peer, args)
+			if err != nil {
+				acks <- false
+				return
+			}
+			rf.mu.Lock()
+			rf.handleAppendEntriesReply(peer, args, reply)
+			ok := reply.Term == term && rf.state == Leader && rf.currentTerm == term
+			rf.mu.Unlock()
+			acks <- ok
+		})
+	}
+	rf.mu.Unlock()
+
+	confirmed, answered := 1, 1 // the leader counts itself
+	for confirmed <= rf.n/2 {
+		if answered == rf.n {
+			return 0, ErrNotLeader
+		}
+		select {
+		case ok := <-acks:
+			answered++
+			if ok {
+				confirmed++
+			}
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if rf.state != Leader || rf.currentTerm != term {
+		return 0, ErrNotLeader
+	}
+	return readIndex, nil
 }
 
 // appendEntry appends command to the leader's log in the current term and

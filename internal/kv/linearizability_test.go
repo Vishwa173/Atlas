@@ -169,13 +169,14 @@ type faults struct {
 	partitions bool
 	crashes    bool
 	unreliable bool
+	logReads   bool // serve Gets through the log instead of ReadIndex
 }
 
 // checkLinearizable runs clients against an n-server cluster for d while
 // injecting the given faults, then checks the recorded history with
 // Porcupine. On a violation it writes a visualization of the history.
 func checkLinearizable(t *testing.T, n, clients int, d time.Duration, f faults) {
-	c := newTestCluster(t, n, Config{RequestTimeout: testRequestTimeout})
+	c := newTestCluster(t, n, Config{RequestTimeout: testRequestTimeout, LogReads: f.logReads})
 	c.setUnreliable(f.unreliable)
 	h := &history{start: time.Now()}
 
@@ -277,6 +278,10 @@ func TestLinearizablePartitions(t *testing.T) {
 
 func TestLinearizableCrashes(t *testing.T) {
 	checkLinearizable(t, 5, 5, 5*time.Second, faults{crashes: true})
+}
+
+func TestLinearizableLogReads(t *testing.T) {
+	checkLinearizable(t, 5, 5, 5*time.Second, faults{partitions: true, crashes: true, logReads: true})
 }
 
 func TestLinearizableChaos(t *testing.T) {

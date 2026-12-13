@@ -3,6 +3,7 @@ package kv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -157,5 +158,47 @@ func TestServerClose(t *testing.T) {
 	}
 	if _, err := submit(c.servers[l], Op{Kind: OpGet, Key: []byte("a")}); !errors.Is(err, ErrStopped) {
 		t.Fatalf("Submit after Close: %v, want ErrStopped", err)
+	}
+}
+
+// TestServerReadWaitsForApply checks that a Get is not served until the DB
+// reflects the log through the read index. On a new leader the commit index
+// can run ahead of what has been applied, briefly; the test widens that gap
+// by rewinding the server's applied index.
+func TestServerReadWaitsForApply(t *testing.T) {
+	s := newTestCluster(t, 1, Config{}).servers[0]
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := submit(s, Op{Kind: OpPut, ClientID: 1, Seq: 1, Key: []byte("a"), Value: []byte("1")}); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+
+	s.mu.Lock()
+	s.applied = 0
+	s.mu.Unlock()
+	got := make(chan string, 1)
+	go func() {
+		v, err := submit(s, Op{Kind: OpGet, Key: []byte("a")})
+		got <- fmt.Sprintf("%s %v", v, err)
+	}()
+	select {
+	case r := <-got:
+		t.Fatalf("Get answered %q before the DB caught up with the read index", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// The next applied entry moves applied past the read index.
+	if _, err := submit(s, Op{Kind: OpPut, ClientID: 1, Seq: 2, Key: []byte("b"), Value: []byte("2")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-got:
+		if r != "1 <nil>" {
+			t.Fatalf("Get = %q, want 1", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Get never answered after the DB caught up")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,27 +29,39 @@ type Config struct {
 	// RequestTimeout bounds how long Submit waits for a request to commit
 	// and apply. Default: 1 s.
 	RequestTimeout time.Duration
+	// LogReads sends every Get through the Raft log like a write, instead
+	// of serving it locally after a ReadIndex round. Both are linearizable;
+	// it exists to compare the two.
+	LogReads bool
 }
 
 // Server is one node of the replicated key-value service. It proposes each
-// client request to Raft, applies committed requests to its DB in log
-// order, and answers a request once the entry holding it is applied.
+// write to Raft, applies committed writes to its DB in log order, and
+// answers a write once the entry holding it is applied. A Get is served from
+// the local DB once the node has confirmed its leadership through
+// Raft.ReadIndex and applied everything committed before the read began.
 //
 // Every node applies every committed entry, but only the leader answers
 // clients: a follower's Submit returns ErrWrongLeader.
 type Server struct {
-	rf      *raft.Raft
-	sm      *stateMachine // used only by applyLoop
-	applyCh chan raft.ApplyMsg
-	timeout time.Duration
-	wg      sync.WaitGroup
-	quit    chan struct{}
-	close   sync.Once
+	rf       *raft.Raft
+	sm       *stateMachine // used only by applyLoop
+	db       *storage.DB
+	applyCh  chan raft.ApplyMsg
+	timeout  time.Duration
+	logReads bool
+	wg       sync.WaitGroup
+	quit     chan struct{}
+	close    sync.Once
 
 	mu sync.Mutex
 	// waiters holds the requests this node proposed that are not yet
 	// applied, by log index.
 	waiters map[uint64]*waiter
+	// applied is the index of the last entry applied to the DB.
+	applied uint64
+	// reads holds Gets waiting for applied to reach their read index.
+	reads []readWaiter
 	// err, once set, is returned by every later Submit: ErrStopped after
 	// Close, or the failure that stopped the apply loop.
 	err error
@@ -59,6 +72,12 @@ type Server struct {
 type waiter struct {
 	term uint64
 	done chan Result // buffered, receives exactly one Result
+}
+
+// readWaiter is a Get waiting for the DB to reflect the log through index.
+type readWaiter struct {
+	index uint64
+	done  chan error // buffered; receives nil once applied reaches index
 }
 
 // NewServer starts node me of an n-node service. Raft sends RPCs through t
@@ -74,11 +93,14 @@ func NewServer(me, n int, t raft.Transport, p raft.Persister, db *storage.DB, cf
 		cfg.RequestTimeout = time.Second
 	}
 	s := &Server{
-		sm:      sm,
-		applyCh: make(chan raft.ApplyMsg),
-		timeout: cfg.RequestTimeout,
-		quit:    make(chan struct{}),
-		waiters: make(map[uint64]*waiter),
+		sm:       sm,
+		db:       db,
+		applyCh:  make(chan raft.ApplyMsg),
+		timeout:  cfg.RequestTimeout,
+		logReads: cfg.LogReads,
+		quit:     make(chan struct{}),
+		waiters:  make(map[uint64]*waiter),
+		applied:  sm.applied,
 	}
 	s.rf, err = raft.New(me, n, t, p, cfg.Raft, s.applyCh)
 	if err != nil {
@@ -104,6 +126,9 @@ func (s *Server) Submit(ctx context.Context, op Op) ([]byte, error) {
 	}
 	if len(op.Key) > 0 && op.Key[0] == 0 {
 		return nil, ErrReservedKey
+	}
+	if op.Kind == OpGet && !s.logReads {
+		return s.read(ctx, op.Key)
 	}
 	if op.Kind != OpPut && op.Kind != OpAppend {
 		op.Value = nil
@@ -169,6 +194,8 @@ func (s *Server) applyLoop() {
 			s.mu.Unlock()
 			return
 		}
+		s.applied = msg.Index
+		s.wakeReadsLocked()
 		if w, ok := s.waiters[msg.Index]; ok {
 			delete(s.waiters, msg.Index)
 			if msg.Term != w.term {
@@ -191,6 +218,81 @@ func (s *Server) failLocked(err error) {
 		w.done <- Result{Err: s.err}
 		delete(s.waiters, index)
 	}
+	for _, r := range s.reads {
+		r.done <- s.err
+	}
+	s.reads = nil
+}
+
+// read serves a Get without a log entry: Raft confirms this node still
+// leads and names a read index, the read waits until the DB reflects the
+// log through that index, and then reads the DB directly. Every write
+// committed before the read began is then visible, and the read takes
+// effect between its call and its return, so it is linearizable.
+func (s *Server) read(ctx context.Context, key []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	s.mu.Lock()
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	index, err := s.rf.ReadIndex(ctx)
+	switch {
+	case errors.Is(err, raft.ErrNotLeader):
+		return nil, ErrWrongLeader
+	case err != nil:
+		return nil, ErrTimeout
+	}
+
+	s.mu.Lock()
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+		return nil, err
+	}
+	if s.applied < index {
+		r := readWaiter{index: index, done: make(chan error, 1)}
+		s.reads = append(s.reads, r)
+		s.mu.Unlock()
+		select {
+		case err := <-r.done:
+			if err != nil {
+				return nil, err
+			}
+		case <-ctx.Done():
+			s.mu.Lock()
+			s.reads = slices.DeleteFunc(s.reads, func(w readWaiter) bool { return w.done == r.done })
+			s.mu.Unlock()
+			return nil, ErrTimeout
+		}
+	} else {
+		s.mu.Unlock()
+	}
+
+	v, err := s.db.Get(key)
+	switch {
+	case err == nil:
+		return v, nil
+	case errors.Is(err, storage.ErrNotFound):
+		return nil, ErrNoKey
+	default:
+		return nil, err
+	}
+}
+
+// wakeReadsLocked releases the reads whose index has been applied. Caller
+// holds mu.
+func (s *Server) wakeReadsLocked() {
+	s.reads = slices.DeleteFunc(s.reads, func(r readWaiter) bool {
+		if r.index <= s.applied {
+			r.done <- nil
+			return true
+		}
+		return false
+	})
 }
 
 // Close stops the server and its Raft node and fails pending requests with
