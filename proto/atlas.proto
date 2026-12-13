@@ -60,11 +60,22 @@ message DeleteResponse {
   Err err = 1;
 }
 
+// StatusRequest asks a node to describe itself, for operators and tools.
+message StatusRequest {}
+
+message StatusResponse {
+  int32 id = 1;
+  uint64 term = 2;
+  bool is_leader = 3;
+  uint64 applied = 4; // index of the last log entry applied to the store
+}
+
 service KV {
   rpc Get(GetRequest) returns (GetResponse);
   rpc Put(PutRequest) returns (PutResponse);
   rpc Append(AppendRequest) returns (AppendResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc Status(StatusRequest) returns (StatusResponse);
 }
 
 // Raft carries the consensus RPCs between nodes. Messages mirror the Go

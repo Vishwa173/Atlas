@@ -124,6 +124,7 @@ deploy/cluster.sh kill 1             # SIGKILL a node; the others elect a new le
 bin/atlas-cli get hello              # still served
 deploy/cluster.sh restart 1          # it recovers from disk and catches up
 
+deploy/cluster.sh kill-leader        # find the leader with `atlas-cli status` and SIGKILL it
 deploy/cluster.sh status
 deploy/cluster.sh stop               # or `clean` to also delete all state
 ```
@@ -153,8 +154,36 @@ Tests live next to the code they test (`go test ./...`).
 
 ## Benchmarks
 
-Throughput, p50/p99 latency, leader failover time, Bloom filter benefit, write
-amplification, and log reads vs. ReadIndex will be published here.
+Measured on one laptop (AMD Ryzen 7 7840HS, 16 threads, NVMe SSD with btrfs): 3
+`atlas-server` processes on localhost, driven by `atlas-cli bench` with 16 concurrent
+clients, 1000 keys and 100-byte values. Every write is fsynced to the Raft log on a
+majority before it is acknowledged.
+
+| Workload | Throughput | p50 | p99 |
+| --- | --- | --- | --- |
+| 100% reads (ReadIndex) | 36,800 ops/s | 0.39 ms | 1.0 ms |
+| 90% reads, 10% writes | 5,870 ops/s | reads 2.3 ms, writes 4.0 ms | reads 7.1 ms, writes 8.9 ms |
+| 100% writes | 930 ops/s | 15.9 ms | 30.7 ms |
+
+| Comparison | Result |
+| --- | --- |
+| Reads: ReadIndex vs. through the log (100% reads) | 36,800 vs. 1,060 ops/s (**35×**); p50 0.39 ms vs. 12.6 ms |
+| Writes: send entries at once vs. on the 50 ms heartbeat | 930 vs. 320 ops/s; p50 15.9 ms vs. 49.9 ms |
+| Leader `kill -9` under load (3 runs) | clients stall 232–430 ms (median 284 ms), 0 failed requests |
+| Lookup of an absent key, 100K keys over several levels | 386 ns with Bloom filters vs. 5,344 ns without (**13.8×**) |
+| Write amplification, 215 MiB of puts | 4.2 random, 2.2 sequential |
+
+Writes are limited by one fsync per log entry on the leader (about 1 ms on this disk):
+batching fsyncs across entries (group commit) is the next optimization.
+
+Reproduce:
+
+```bash
+deploy/cluster.sh start
+bin/atlas-cli bench -duration 10s -reads 0.9         # see bench -h for options
+(sleep 3; deploy/cluster.sh kill-leader) & bin/atlas-cli bench -duration 10s
+go test -run '^$' -bench DBGetAbsent ./internal/storage
+```
 
 ## Roadmap
 
@@ -169,8 +198,8 @@ amplification, and log reads vs. ReadIndex will be published here.
 - [x] KV service with client deduplication
 - [x] gRPC transport and multi-process cluster
 - [x] Linearizability checking under faults
-- [ ] ReadIndex reads
-- [ ] Benchmarks
+- [x] ReadIndex reads
+- [x] Benchmarks
 - [ ] Raft snapshots and `InstallSnapshot`
 
 ## References

@@ -369,7 +369,7 @@ func (db *DB) writeCompaction(c *compaction) (outputs []compactionOutput, err er
 			num := db.nextFileNum
 			db.nextFileNum++
 			db.mu.Unlock()
-			if out, err = createTable(db.dir, num); err != nil {
+			if out, err = createTable(db.dir, num, db.tableOpts); err != nil {
 				return nil, err
 			}
 			gp.bytes = 0

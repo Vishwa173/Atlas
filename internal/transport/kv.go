@@ -23,12 +23,26 @@ import (
 // which a client treats like an unreachable node.
 type KVService struct {
 	pb.UnimplementedKVServer
-	s kv.Conn
+	id int
+	s  Backend
 }
 
-// NewKVService returns a service that submits requests to s.
-func NewKVService(s kv.Conn) *KVService {
-	return &KVService{s: s}
+// Backend is what a KVService serves: a key-value server that accepts
+// requests and reports its status. *kv.Server implements it.
+type Backend interface {
+	kv.Conn
+	Status() kv.Status
+}
+
+// NewKVService returns a service for node id that submits requests to s.
+func NewKVService(id int, s Backend) *KVService {
+	return &KVService{id: id, s: s}
+}
+
+// Status implements pb.KVServer.
+func (svc *KVService) Status(context.Context, *pb.StatusRequest) (*pb.StatusResponse, error) {
+	st := svc.s.Status()
+	return &pb.StatusResponse{Id: int32(svc.id), Term: st.Term, IsLeader: st.IsLeader, Applied: st.Applied}, nil
 }
 
 // Get implements pb.KVServer.
@@ -120,6 +134,13 @@ func DialKV(addr string, timeout time.Duration) (*KVConn, error) {
 		return nil, err
 	}
 	return &KVConn{conn: conn, client: pb.NewKVClient(conn), timeout: timeout}, nil
+}
+
+// Status asks the node for its status.
+func (c *KVConn) Status(ctx context.Context) (*pb.StatusResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	return c.client.Status(ctx, &pb.StatusRequest{})
 }
 
 // Close closes the connection.

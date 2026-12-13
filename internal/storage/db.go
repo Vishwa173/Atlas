@@ -49,6 +49,10 @@ type Options struct {
 	// it is compacted into level 2. Each deeper level may hold ten times the
 	// level above it. Zero means 10 MiB.
 	BaseLevelSize int
+	// BloomBitsPerKey sizes the Bloom filter written into each table: 10
+	// bits per key gives about 1% false positives. Zero means 10; a
+	// negative value writes no filter, so every lookup reads a block.
+	BloomBitsPerKey int
 }
 
 // DB is a key-value store built as a log-structured merge tree. Writes are
@@ -65,6 +69,7 @@ type DB struct {
 	memTableSize   int
 	targetFileSize uint64
 	baseLevelSize  uint64
+	tableOpts      tableOptions
 
 	mu   sync.RWMutex
 	cond *sync.Cond // signalled when a flush or compaction finishes; uses mu
@@ -154,6 +159,7 @@ func Open(dir string, opts Options) (*DB, error) {
 	if opts.BaseLevelSize > 0 {
 		db.baseLevelSize = uint64(opts.BaseLevelSize)
 	}
+	db.tableOpts = tableOptions{bloomBitsPerKey: opts.BloomBitsPerKey}
 	db.cond = sync.NewCond(&db.mu)
 	if err := db.recover(); err != nil {
 		db.closeFiles()
@@ -204,7 +210,7 @@ func (db *DB) recover() error {
 	if mem.Len() > 0 {
 		num := st.nextFileNum
 		st.nextFileNum++
-		meta, err := writeMemTable(db.dir, num, mem)
+		meta, err := writeMemTable(db.dir, num, mem, db.tableOpts)
 		if err != nil {
 			return err
 		}
@@ -514,7 +520,7 @@ func (db *DB) flushImm() {
 	db.nextFileNum++
 	db.mu.Unlock()
 
-	meta, err := writeMemTable(db.dir, num, imm)
+	meta, err := writeMemTable(db.dir, num, imm, db.tableOpts)
 	var t *tableFile
 	if err == nil {
 		t, err = openTableFile(db.dir, &meta)
@@ -604,8 +610,8 @@ func (db *DB) closeFiles() error {
 
 // writeMemTable writes every entry of mem to a new table numbered num and
 // syncs it and its directory.
-func writeMemTable(dir string, num uint64, mem *MemTable) (fileMeta, error) {
-	out, err := createTable(dir, num)
+func writeMemTable(dir string, num uint64, mem *MemTable, opts tableOptions) (fileMeta, error) {
+	out, err := createTable(dir, num, opts)
 	if err != nil {
 		return fileMeta{}, err
 	}
@@ -634,13 +640,13 @@ type tableOutput struct {
 
 // createTable creates the file for a new table numbered num. It fails if the
 // file exists.
-func createTable(dir string, num uint64) (*tableOutput, error) {
+func createTable(dir string, num uint64, opts tableOptions) (*tableOutput, error) {
 	path := tableFileName(dir, num)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	return &tableOutput{num: num, path: path, f: f, w: newTableWriter(f, tableOptions{})}, nil
+	return &tableOutput{num: num, path: path, f: f, w: newTableWriter(f, opts)}, nil
 }
 
 // finish completes the table, syncs and closes its file, and returns its

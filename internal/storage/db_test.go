@@ -1,8 +1,8 @@
 package storage
 
 import (
+	"bytes"
 	"fmt"
-	"github.com/Vishwa173/Atlas/internal/wal"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/Vishwa173/Atlas/internal/wal"
 )
 
 func openDB(t *testing.T, dir string) *DB {
@@ -607,5 +609,43 @@ func checkView(t *testing.T, r *rand.Rand, phase string, keys int,
 		if err := it.Close(); err != nil {
 			t.Fatalf("%s: iterator: %v", phase, err)
 		}
+	}
+}
+
+// BenchmarkDBGetAbsent looks up keys that fall inside every table's key
+// range but are in none of them, so each lookup consults every overlapping
+// table: the case Bloom filters exist for. Tables are in level 0 and
+// deeper levels, as a store that has been written for a while would be.
+func BenchmarkDBGetAbsent(b *testing.B) {
+	for _, bloom := range []struct {
+		name string
+		bits int
+	}{{"bloom=on", 0}, {"bloom=off", -1}} {
+		b.Run(bloom.name, func(b *testing.B) {
+			db, err := Open(b.TempDir(), Options{
+				MemTableSize:    256 << 10,
+				TargetFileSize:  256 << 10,
+				BaseLevelSize:   1 << 20,
+				BloomBitsPerKey: bloom.bits,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			const n = 100_000
+			value := bytes.Repeat([]byte{'v'}, 100)
+			for _, i := range rand.Perm(n) {
+				if err := db.Put(fmt.Appendf(nil, "key%08d", i*2), value); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				if _, err := db.Get(fmt.Appendf(nil, "key%08d", (i%n)*2+1)); err != ErrNotFound {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

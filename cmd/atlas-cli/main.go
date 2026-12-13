@@ -1,13 +1,16 @@
 // Command atlas-cli sends requests to an Atlas cluster.
 //
-//	atlas-cli [-servers addr0,addr1,...] get KEY
-//	atlas-cli [-servers addr0,addr1,...] put KEY VALUE
-//	atlas-cli [-servers addr0,addr1,...] append KEY VALUE
-//	atlas-cli [-servers addr0,addr1,...] del KEY
+//	atlas-cli [flags] get KEY
+//	atlas-cli [flags] put KEY VALUE
+//	atlas-cli [flags] append KEY VALUE
+//	atlas-cli [flags] del KEY
+//	atlas-cli [flags] status
+//	atlas-cli [flags] bench [bench flags]
 //
-// It finds the leader itself and retries until the request succeeds or
+// Requests find the leader themselves and retry until they succeed or
 // -timeout passes. The exit status is 0 on success, 1 if a get finds no
-// value, and 2 on any other failure.
+// value, and 2 on any other failure. Run "atlas-cli bench -h" for the
+// benchmark's options.
 package main
 
 import (
@@ -26,14 +29,14 @@ import (
 const defaultServers = "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003"
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: atlas-cli [flags] get KEY | put KEY VALUE | append KEY VALUE | del KEY")
+	fmt.Fprintln(os.Stderr, "usage: atlas-cli [flags] get KEY | put KEY VALUE | append KEY VALUE | del KEY | status | bench [bench flags]")
 	flag.PrintDefaults()
 	os.Exit(2)
 }
 
 func main() {
 	servers := flag.String("servers", defaultServers, "comma-separated gRPC addresses of the cluster's nodes")
-	timeout := flag.Duration("timeout", 10*time.Second, "give up after this long")
+	timeout := flag.Duration("timeout", 10*time.Second, "give up on a request after this long")
 	flag.Usage = usage
 	flag.Parse()
 
@@ -42,12 +45,8 @@ func main() {
 		usage()
 	}
 	cmd, args := args[0], args[1:]
-	want := map[string]int{"get": 1, "put": 2, "append": 2, "del": 1}
-	if n, ok := want[cmd]; !ok || len(args) != n {
-		usage()
-	}
 
-	var conns []kv.Conn
+	var conns []*transport.KVConn
 	for _, addr := range strings.Split(*servers, ",") {
 		c, err := transport.DialKV(addr, 0)
 		if err != nil {
@@ -56,8 +55,21 @@ func main() {
 		defer c.Close()
 		conns = append(conns, c)
 	}
-	ck := kv.NewClerk(conns)
 
+	switch cmd {
+	case "status":
+		status(conns)
+		return
+	case "bench":
+		bench(conns, args)
+		return
+	}
+	want := map[string]int{"get": 1, "put": 2, "append": 2, "del": 1}
+	if n, ok := want[cmd]; !ok || len(args) != n {
+		usage()
+	}
+
+	ck := kv.NewClerk(asConns(conns))
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	key := []byte(args[0])
@@ -81,6 +93,34 @@ func main() {
 	}
 	if err != nil {
 		fail(err)
+	}
+}
+
+// asConns returns conns as the interface a Clerk takes.
+func asConns(conns []*transport.KVConn) []kv.Conn {
+	out := make([]kv.Conn, len(conns))
+	for i, c := range conns {
+		out[i] = c
+	}
+	return out
+}
+
+// status prints one line per node: its id, role, term and applied index,
+// or that it did not answer.
+func status(conns []*transport.KVConn) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for i, c := range conns {
+		st, err := c.Status(ctx)
+		if err != nil {
+			fmt.Printf("server %d: down\n", i)
+			continue
+		}
+		role := "follower"
+		if st.IsLeader {
+			role = "leader"
+		}
+		fmt.Printf("server %d: node %d %-8s term %d applied %d\n", i, st.Id, role, st.Term, st.Applied)
 	}
 }
 

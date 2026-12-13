@@ -104,7 +104,8 @@ type tableOptions struct {
 	// cut once it reaches this size, so blocks may exceed it by one entry.
 	blockSize int
 	// bloomBitsPerKey sets the size of the filter, and so its false-positive
-	// rate: 10 bits per key gives about 1%.
+	// rate: 10 bits per key gives about 1%. A negative value writes an empty
+	// filter, which readers treat as "may contain" for every key.
 	bloomBitsPerKey int
 }
 
@@ -141,7 +142,7 @@ func newTableWriter(w io.Writer, opts tableOptions) *tableWriter {
 	if opts.blockSize <= 0 {
 		opts.blockSize = defaultBlockSize
 	}
-	if opts.bloomBitsPerKey <= 0 {
+	if opts.bloomBitsPerKey == 0 {
 		opts.bloomBitsPerKey = defaultBloomBitsPerKey
 	}
 	return &tableWriter{w: bufio.NewWriterSize(w, 64<<10), opts: opts}
@@ -200,7 +201,11 @@ func (t *tableWriter) Finish() (tableMeta, error) {
 			return tableMeta{}, err
 		}
 	}
-	filter, err := t.writeBlock(t.bloom.finish(t.opts.bloomBitsPerKey))
+	var contents []byte
+	if t.opts.bloomBitsPerKey > 0 {
+		contents = t.bloom.finish(t.opts.bloomBitsPerKey)
+	}
+	filter, err := t.writeBlock(contents)
 	if err != nil {
 		return tableMeta{}, err
 	}

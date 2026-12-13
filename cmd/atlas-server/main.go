@@ -27,6 +27,7 @@ func main() {
 	peers := flag.String("peers", "", "comma-separated gRPC addresses of every node, in id order")
 	dir := flag.String("dir", "", "directory for this node's state")
 	timeout := flag.Duration("request-timeout", time.Second, "how long a client request may wait to commit")
+	logReads := flag.Bool("log-reads", false, "serve gets through the Raft log instead of ReadIndex (for comparison)")
 	flag.Parse()
 
 	addrs := strings.Split(*peers, ",")
@@ -41,7 +42,7 @@ func main() {
 		ID:    *id,
 		Addrs: addrs,
 		Dir:   *dir,
-		KV:    kv.Config{RequestTimeout: *timeout},
+		KV:    kv.Config{RequestTimeout: *timeout, LogReads: *logReads},
 	})
 	if err != nil {
 		log.Fatal(err)

@@ -210,3 +210,42 @@ func TestStartFailsCleanly(t *testing.T) {
 	}
 	db.Close()
 }
+
+func TestStatusReportsOneLeader(t *testing.T) {
+	c := newTestCluster(t, 3)
+	ck := c.clerk()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := ck.Put(ctx, []byte("a"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	leader := c.leader()
+
+	leaders := 0
+	for i, addr := range c.addrs {
+		conn, err := transport.DialKV(addr, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := conn.Status(ctx)
+		conn.Close()
+		if err != nil {
+			t.Fatalf("node %d: Status: %v", i, err)
+		}
+		if int(st.Id) != i || st.Term == 0 {
+			t.Fatalf("node %d: status %v", i, st)
+		}
+		if st.IsLeader {
+			leaders++
+			if i != leader {
+				t.Fatalf("node %d reports leading, but node %d leads", i, leader)
+			}
+			if st.Applied < 2 {
+				t.Fatalf("leader applied %d, want at least 2 (no-op and Put)", st.Applied)
+			}
+		}
+	}
+	if leaders != 1 {
+		t.Fatalf("%d nodes report leading, want 1", leaders)
+	}
+}

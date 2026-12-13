@@ -110,6 +110,22 @@ func NewServer(me, n int, t raft.Transport, p raft.Persister, db *storage.DB, cf
 	return s, nil
 }
 
+// Status describes a server's view of the cluster.
+type Status struct {
+	Term     uint64
+	IsLeader bool
+	Applied  uint64 // index of the last log entry applied to the DB
+}
+
+// Status returns the server's current term, whether it believes it is the
+// leader, and how far it has applied the log.
+func (s *Server) Status() Status {
+	term, isLeader := s.rf.State()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return Status{Term: term, IsLeader: isLeader, Applied: s.applied}
+}
+
 // Raft returns the server's Raft node, which handles RPCs from its peers.
 func (s *Server) Raft() *raft.Raft {
 	return s.rf

@@ -739,3 +739,28 @@ func BenchmarkTableGet(b *testing.B) {
 		}
 	})
 }
+
+func TestTableWithoutFilter(t *testing.T) {
+	var buf bytes.Buffer
+	w := newTableWriter(&buf, tableOptions{bloomBitsPerKey: -1})
+	for i := range 100 {
+		if err := w.Add(makeInternalKey(fmt.Appendf(nil, "key%03d", i), 1, kindPut), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	tr := openTestTable(t, buf.Bytes())
+	if len(tr.filter) != 0 {
+		t.Fatalf("filter holds %d bytes, want none", len(tr.filter))
+	}
+	for i := range 100 {
+		if _, _, ok, err := tr.get(fmt.Appendf(nil, "key%03d", i), maxSeq); !ok || err != nil {
+			t.Fatalf("key%03d: ok %v, err %v", i, ok, err)
+		}
+	}
+	if _, _, ok, err := tr.get([]byte("key050x"), maxSeq); ok || err != nil {
+		t.Fatalf("absent key: ok %v, err %v", ok, err)
+	}
+}

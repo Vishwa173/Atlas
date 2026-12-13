@@ -516,6 +516,111 @@ func (x *DeleteResponse) GetErr() Err {
 	return Err_OK
 }
 
+// StatusRequest asks a node to describe itself, for operators and tools.
+type StatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StatusRequest) Reset() {
+	*x = StatusRequest{}
+	mi := &file_proto_atlas_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StatusRequest) ProtoMessage() {}
+
+func (x *StatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_atlas_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StatusRequest.ProtoReflect.Descriptor instead.
+func (*StatusRequest) Descriptor() ([]byte, []int) {
+	return file_proto_atlas_proto_rawDescGZIP(), []int{8}
+}
+
+type StatusResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            int32                  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	Term          uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
+	IsLeader      bool                   `protobuf:"varint,3,opt,name=is_leader,json=isLeader,proto3" json:"is_leader,omitempty"`
+	Applied       uint64                 `protobuf:"varint,4,opt,name=applied,proto3" json:"applied,omitempty"` // index of the last log entry applied to the store
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StatusResponse) Reset() {
+	*x = StatusResponse{}
+	mi := &file_proto_atlas_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StatusResponse) ProtoMessage() {}
+
+func (x *StatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_atlas_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StatusResponse.ProtoReflect.Descriptor instead.
+func (*StatusResponse) Descriptor() ([]byte, []int) {
+	return file_proto_atlas_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *StatusResponse) GetId() int32 {
+	if x != nil {
+		return x.Id
+	}
+	return 0
+}
+
+func (x *StatusResponse) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *StatusResponse) GetIsLeader() bool {
+	if x != nil {
+		return x.IsLeader
+	}
+	return false
+}
+
+func (x *StatusResponse) GetApplied() uint64 {
+	if x != nil {
+		return x.Applied
+	}
+	return 0
+}
+
 type Entry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Index         uint64                 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
@@ -527,7 +632,7 @@ type Entry struct {
 
 func (x *Entry) Reset() {
 	*x = Entry{}
-	mi := &file_proto_atlas_proto_msgTypes[8]
+	mi := &file_proto_atlas_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -539,7 +644,7 @@ func (x *Entry) String() string {
 func (*Entry) ProtoMessage() {}
 
 func (x *Entry) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_atlas_proto_msgTypes[8]
+	mi := &file_proto_atlas_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -552,7 +657,7 @@ func (x *Entry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Entry.ProtoReflect.Descriptor instead.
 func (*Entry) Descriptor() ([]byte, []int) {
-	return file_proto_atlas_proto_rawDescGZIP(), []int{8}
+	return file_proto_atlas_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *Entry) GetIndex() uint64 {
@@ -588,7 +693,7 @@ type RequestVoteRequest struct {
 
 func (x *RequestVoteRequest) Reset() {
 	*x = RequestVoteRequest{}
-	mi := &file_proto_atlas_proto_msgTypes[9]
+	mi := &file_proto_atlas_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -600,7 +705,7 @@ func (x *RequestVoteRequest) String() string {
 func (*RequestVoteRequest) ProtoMessage() {}
 
 func (x *RequestVoteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_atlas_proto_msgTypes[9]
+	mi := &file_proto_atlas_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -613,7 +718,7 @@ func (x *RequestVoteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestVoteRequest.ProtoReflect.Descriptor instead.
 func (*RequestVoteRequest) Descriptor() ([]byte, []int) {
-	return file_proto_atlas_proto_rawDescGZIP(), []int{9}
+	return file_proto_atlas_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RequestVoteRequest) GetTerm() uint64 {
@@ -654,7 +759,7 @@ type RequestVoteResponse struct {
 
 func (x *RequestVoteResponse) Reset() {
 	*x = RequestVoteResponse{}
-	mi := &file_proto_atlas_proto_msgTypes[10]
+	mi := &file_proto_atlas_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -666,7 +771,7 @@ func (x *RequestVoteResponse) String() string {
 func (*RequestVoteResponse) ProtoMessage() {}
 
 func (x *RequestVoteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_atlas_proto_msgTypes[10]
+	mi := &file_proto_atlas_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -679,7 +784,7 @@ func (x *RequestVoteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RequestVoteResponse.ProtoReflect.Descriptor instead.
 func (*RequestVoteResponse) Descriptor() ([]byte, []int) {
-	return file_proto_atlas_proto_rawDescGZIP(), []int{10}
+	return file_proto_atlas_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *RequestVoteResponse) GetTerm() uint64 {
@@ -710,7 +815,7 @@ type AppendEntriesRequest struct {
 
 func (x *AppendEntriesRequest) Reset() {
 	*x = AppendEntriesRequest{}
-	mi := &file_proto_atlas_proto_msgTypes[11]
+	mi := &file_proto_atlas_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -722,7 +827,7 @@ func (x *AppendEntriesRequest) String() string {
 func (*AppendEntriesRequest) ProtoMessage() {}
 
 func (x *AppendEntriesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_atlas_proto_msgTypes[11]
+	mi := &file_proto_atlas_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -735,7 +840,7 @@ func (x *AppendEntriesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendEntriesRequest.ProtoReflect.Descriptor instead.
 func (*AppendEntriesRequest) Descriptor() ([]byte, []int) {
-	return file_proto_atlas_proto_rawDescGZIP(), []int{11}
+	return file_proto_atlas_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *AppendEntriesRequest) GetTerm() uint64 {
@@ -793,7 +898,7 @@ type AppendEntriesResponse struct {
 
 func (x *AppendEntriesResponse) Reset() {
 	*x = AppendEntriesResponse{}
-	mi := &file_proto_atlas_proto_msgTypes[12]
+	mi := &file_proto_atlas_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -805,7 +910,7 @@ func (x *AppendEntriesResponse) String() string {
 func (*AppendEntriesResponse) ProtoMessage() {}
 
 func (x *AppendEntriesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_atlas_proto_msgTypes[12]
+	mi := &file_proto_atlas_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -818,7 +923,7 @@ func (x *AppendEntriesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendEntriesResponse.ProtoReflect.Descriptor instead.
 func (*AppendEntriesResponse) Descriptor() ([]byte, []int) {
-	return file_proto_atlas_proto_rawDescGZIP(), []int{12}
+	return file_proto_atlas_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *AppendEntriesResponse) GetTerm() uint64 {
@@ -893,7 +998,13 @@ const file_proto_atlas_proto_rawDesc = "" +
 	"\x03seq\x18\x03 \x01(\x04R\x03seq\".\n" +
 	"\x0eDeleteResponse\x12\x1c\n" +
 	"\x03err\x18\x01 \x01(\x0e2\n" +
-	".atlas.ErrR\x03err\"K\n" +
+	".atlas.ErrR\x03err\"\x0f\n" +
+	"\rStatusRequest\"k\n" +
+	"\x0eStatusResponse\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\x05R\x02id\x12\x12\n" +
+	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x1b\n" +
+	"\tis_leader\x18\x03 \x01(\bR\bisLeader\x12\x18\n" +
+	"\aapplied\x18\x04 \x01(\x04R\aapplied\"K\n" +
 	"\x05Entry\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x18\n" +
@@ -924,12 +1035,13 @@ const file_proto_atlas_proto_rawDesc = "" +
 	"\fWRONG_LEADER\x10\x01\x12\v\n" +
 	"\aTIMEOUT\x10\x02\x12\r\n" +
 	"\tNOT_FOUND\x10\x03\x12\x10\n" +
-	"\fRESERVED_KEY\x10\x042\xce\x01\n" +
+	"\fRESERVED_KEY\x10\x042\x85\x02\n" +
 	"\x02KV\x12,\n" +
 	"\x03Get\x12\x11.atlas.GetRequest\x1a\x12.atlas.GetResponse\x12,\n" +
 	"\x03Put\x12\x11.atlas.PutRequest\x1a\x12.atlas.PutResponse\x125\n" +
 	"\x06Append\x12\x14.atlas.AppendRequest\x1a\x15.atlas.AppendResponse\x125\n" +
-	"\x06Delete\x12\x14.atlas.DeleteRequest\x1a\x15.atlas.DeleteResponse2\x98\x01\n" +
+	"\x06Delete\x12\x14.atlas.DeleteRequest\x1a\x15.atlas.DeleteResponse\x125\n" +
+	"\x06Status\x12\x14.atlas.StatusRequest\x1a\x15.atlas.StatusResponse2\x98\x01\n" +
 	"\x04Raft\x12D\n" +
 	"\vRequestVote\x12\x19.atlas.RequestVoteRequest\x1a\x1a.atlas.RequestVoteResponse\x12J\n" +
 	"\rAppendEntries\x12\x1b.atlas.AppendEntriesRequest\x1a\x1c.atlas.AppendEntriesResponseB\"Z github.com/Vishwa173/Atlas/protob\x06proto3"
@@ -947,7 +1059,7 @@ func file_proto_atlas_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_atlas_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_atlas_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_proto_atlas_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_proto_atlas_proto_goTypes = []any{
 	(Err)(0),                      // 0: atlas.Err
 	(*GetRequest)(nil),            // 1: atlas.GetRequest
@@ -958,32 +1070,36 @@ var file_proto_atlas_proto_goTypes = []any{
 	(*AppendResponse)(nil),        // 6: atlas.AppendResponse
 	(*DeleteRequest)(nil),         // 7: atlas.DeleteRequest
 	(*DeleteResponse)(nil),        // 8: atlas.DeleteResponse
-	(*Entry)(nil),                 // 9: atlas.Entry
-	(*RequestVoteRequest)(nil),    // 10: atlas.RequestVoteRequest
-	(*RequestVoteResponse)(nil),   // 11: atlas.RequestVoteResponse
-	(*AppendEntriesRequest)(nil),  // 12: atlas.AppendEntriesRequest
-	(*AppendEntriesResponse)(nil), // 13: atlas.AppendEntriesResponse
+	(*StatusRequest)(nil),         // 9: atlas.StatusRequest
+	(*StatusResponse)(nil),        // 10: atlas.StatusResponse
+	(*Entry)(nil),                 // 11: atlas.Entry
+	(*RequestVoteRequest)(nil),    // 12: atlas.RequestVoteRequest
+	(*RequestVoteResponse)(nil),   // 13: atlas.RequestVoteResponse
+	(*AppendEntriesRequest)(nil),  // 14: atlas.AppendEntriesRequest
+	(*AppendEntriesResponse)(nil), // 15: atlas.AppendEntriesResponse
 }
 var file_proto_atlas_proto_depIdxs = []int32{
 	0,  // 0: atlas.GetResponse.err:type_name -> atlas.Err
 	0,  // 1: atlas.PutResponse.err:type_name -> atlas.Err
 	0,  // 2: atlas.AppendResponse.err:type_name -> atlas.Err
 	0,  // 3: atlas.DeleteResponse.err:type_name -> atlas.Err
-	9,  // 4: atlas.AppendEntriesRequest.entries:type_name -> atlas.Entry
+	11, // 4: atlas.AppendEntriesRequest.entries:type_name -> atlas.Entry
 	1,  // 5: atlas.KV.Get:input_type -> atlas.GetRequest
 	3,  // 6: atlas.KV.Put:input_type -> atlas.PutRequest
 	5,  // 7: atlas.KV.Append:input_type -> atlas.AppendRequest
 	7,  // 8: atlas.KV.Delete:input_type -> atlas.DeleteRequest
-	10, // 9: atlas.Raft.RequestVote:input_type -> atlas.RequestVoteRequest
-	12, // 10: atlas.Raft.AppendEntries:input_type -> atlas.AppendEntriesRequest
-	2,  // 11: atlas.KV.Get:output_type -> atlas.GetResponse
-	4,  // 12: atlas.KV.Put:output_type -> atlas.PutResponse
-	6,  // 13: atlas.KV.Append:output_type -> atlas.AppendResponse
-	8,  // 14: atlas.KV.Delete:output_type -> atlas.DeleteResponse
-	11, // 15: atlas.Raft.RequestVote:output_type -> atlas.RequestVoteResponse
-	13, // 16: atlas.Raft.AppendEntries:output_type -> atlas.AppendEntriesResponse
-	11, // [11:17] is the sub-list for method output_type
-	5,  // [5:11] is the sub-list for method input_type
+	9,  // 9: atlas.KV.Status:input_type -> atlas.StatusRequest
+	12, // 10: atlas.Raft.RequestVote:input_type -> atlas.RequestVoteRequest
+	14, // 11: atlas.Raft.AppendEntries:input_type -> atlas.AppendEntriesRequest
+	2,  // 12: atlas.KV.Get:output_type -> atlas.GetResponse
+	4,  // 13: atlas.KV.Put:output_type -> atlas.PutResponse
+	6,  // 14: atlas.KV.Append:output_type -> atlas.AppendResponse
+	8,  // 15: atlas.KV.Delete:output_type -> atlas.DeleteResponse
+	10, // 16: atlas.KV.Status:output_type -> atlas.StatusResponse
+	13, // 17: atlas.Raft.RequestVote:output_type -> atlas.RequestVoteResponse
+	15, // 18: atlas.Raft.AppendEntries:output_type -> atlas.AppendEntriesResponse
+	12, // [12:19] is the sub-list for method output_type
+	5,  // [5:12] is the sub-list for method input_type
 	5,  // [5:5] is the sub-list for extension type_name
 	5,  // [5:5] is the sub-list for extension extendee
 	0,  // [0:5] is the sub-list for field type_name
@@ -1000,7 +1116,7 @@ func file_proto_atlas_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_atlas_proto_rawDesc), len(file_proto_atlas_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

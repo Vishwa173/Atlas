@@ -89,7 +89,7 @@ func Start(cfg Config) (_ *Node, err error) {
 
 	n.grpc = grpc.NewServer()
 	pb.RegisterRaftServer(n.grpc, transport.NewRaftService(n.kv.Raft()))
-	pb.RegisterKVServer(n.grpc, transport.NewKVService(n.kv))
+	pb.RegisterKVServer(n.grpc, transport.NewKVService(cfg.ID, n.kv))
 	go func() { n.served <- n.grpc.Serve(n.lis) }()
 	return n, nil
 }
