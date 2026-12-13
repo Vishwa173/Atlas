@@ -1,7 +1,57 @@
+// Command atlas-server runs one node of an Atlas cluster.
+//
+//	atlas-server -id 0 -peers 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 -dir data/node0
+//
+// Every node is started with the same -peers list, in the same order; -id
+// picks this node's entry, which is also the address it listens on. The node
+// keeps its state under -dir and resumes from it on restart. SIGINT or
+// SIGTERM shuts it down cleanly.
 package main
 
-import "fmt"
+import (
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Vishwa173/Atlas/internal/kv"
+	"github.com/Vishwa173/Atlas/internal/node"
+)
 
 func main() {
-	fmt.Println("atlas-server: not implemented yet")
+	id := flag.Int("id", -1, "this node's index in -peers")
+	peers := flag.String("peers", "", "comma-separated gRPC addresses of every node, in id order")
+	dir := flag.String("dir", "", "directory for this node's state")
+	timeout := flag.Duration("request-timeout", time.Second, "how long a client request may wait to commit")
+	flag.Parse()
+
+	addrs := strings.Split(*peers, ",")
+	if *peers == "" || *dir == "" || *id < 0 || *id >= len(addrs) {
+		fmt.Fprintln(os.Stderr, "usage: atlas-server -id N -peers addr0,addr1,... -dir DIR")
+		flag.PrintDefaults()
+		os.Exit(2)
+	}
+
+	log.SetPrefix(fmt.Sprintf("node %d: ", *id))
+	n, err := node.Start(node.Config{
+		ID:    *id,
+		Addrs: addrs,
+		Dir:   *dir,
+		KV:    kv.Config{RequestTimeout: *timeout},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("serving on %s, state in %s", n.Addr(), *dir)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	log.Printf("received %v, shutting down", <-sig)
+	if err := n.Close(); err != nil {
+		log.Fatal(err)
+	}
 }

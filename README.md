@@ -27,7 +27,7 @@ cluster over gRPC.
 
 ## Architecture
 
-```
+```text
                  ┌──────────────────────── Node (leader) ────────────────────────┐
                  │                                                               │
   client ──gRPC──▶  KV service      Get / Put / Delete, client dedup table       │
@@ -55,7 +55,7 @@ A write flows through the system like this:
 ### Storage engine
 
 | Component | Purpose |
-|---|---|
+| --- | --- |
 | Write-ahead log | CRC-checked records; recovery truncates torn writes |
 | MemTable | Skiplist of internal keys (`user key ‖ seq ‖ kind`), newest version first |
 | SSTables | Immutable sorted files with data blocks, an index block and a footer |
@@ -67,24 +67,26 @@ A write flows through the system like this:
 ### Consensus
 
 | Feature | Notes |
-|---|---|
+| --- | --- |
 | Leader election | Randomized timeouts, election restriction |
 | Log replication | Consistency check plus fast backup (`XTerm` / `XIndex` / `XLen`) |
 | Commitment | Current-term rule (Raft Figure 8) with a no-op entry on election |
-| Persistence | Term and vote file replaced atomically; append-only log segments |
+| Persistence | Term, vote and entries in one checksummed append-only log, fsynced before replying |
 | Reads | Through the log, and via ReadIndex |
 
 ## Project layout
 
-```
+```text
 cmd/
-  atlas-server/     node binary (--id, --peers, --data-dir, --listen)
-  atlas-cli/        client and load generator
+  atlas-server/     node binary (-id, -peers, -dir)
+  atlas-cli/        command-line client
 internal/
   wal/              checksummed append-only log, shared by storage and raft
   storage/          LSM engine; knows nothing about Raft
   raft/             consensus; entries are opaque []byte
-  kv/               glues Raft and storage into the KV service
+  kv/               glues Raft and storage into the KV service; Clerk client
+  transport/        gRPC adapters for Raft RPCs and the client API
+  node/             assembles one process: storage, Raft, KV server, gRPC
 proto/              gRPC service definitions
 test/               linearizability, crash and partition tests
 bench/              benchmarks
@@ -95,7 +97,7 @@ deploy/             scripts to run a local cluster
 
 ## Getting started
 
-**Requirements:** Go 1.25+, `protoc` with `protoc-gen-go` and `protoc-gen-go-grpc`.
+**Requirements:** Go 1.27+, `protoc` with `protoc-gen-go` and `protoc-gen-go-grpc`.
 
 ```bash
 git clone https://github.com/Vishwa173/Atlas.git
@@ -108,7 +110,27 @@ make lint     # go vet + staticcheck
 make proto    # regenerate gRPC code
 ```
 
-Running a local 3-node cluster will be documented here once the server is complete.
+### Running a local cluster
+
+`deploy/cluster.sh` runs 3 nodes as separate processes on ports 7001–7003, with state in
+`data/nodeN`:
+
+```bash
+deploy/cluster.sh start              # build and start all 3 nodes
+bin/atlas-cli put hello world
+bin/atlas-cli append hello '!'
+bin/atlas-cli get hello              # world!
+
+deploy/cluster.sh kill 1             # SIGKILL a node; the others elect a new leader if needed
+bin/atlas-cli get hello              # still served
+deploy/cluster.sh restart 1          # it recovers from disk and catches up
+
+deploy/cluster.sh status
+deploy/cluster.sh stop               # or `clean` to also delete all state
+```
+
+`atlas-cli` finds the leader by itself and retries until `-timeout` (default 10 s). It exits
+with status 1 when a key is not found.
 
 ## Testing strategy
 
@@ -130,15 +152,15 @@ amplification, and log reads vs. ReadIndex will be published here.
 ## Roadmap
 
 - [x] Write-ahead log with crash recovery
-- [ ] Skiplist MemTable, internal keys, atomic batches
-- [ ] SSTables, Bloom filters, flush, MANIFEST
-- [ ] Merging iterators and range scans
-- [ ] Leveled compaction
-- [ ] Raft leader election
-- [ ] Raft log replication and commitment
-- [ ] Raft persistence
-- [ ] KV service with client deduplication
-- [ ] gRPC transport and multi-process cluster
+- [x] Skiplist MemTable, internal keys, atomic batches
+- [x] SSTables, Bloom filters, flush, MANIFEST
+- [x] Merging iterators and range scans
+- [x] Leveled compaction
+- [x] Raft leader election
+- [x] Raft log replication and commitment
+- [x] Raft persistence
+- [x] KV service with client deduplication
+- [x] gRPC transport and multi-process cluster
 - [ ] Linearizability checking under faults
 - [ ] ReadIndex reads
 - [ ] Benchmarks
