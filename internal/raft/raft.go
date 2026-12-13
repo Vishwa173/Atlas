@@ -110,6 +110,11 @@ type Raft struct {
 	// last log index so it counts itself toward a majority.
 	nextIndex  []uint64 // index of the next entry to send to each node
 	matchIndex []uint64 // highest index known to be replicated on each node
+
+	// replicate wakes the leader's replicateLoop to send new entries at
+	// once rather than at the next heartbeat. It holds at most one wake-up,
+	// so entries appended in quick succession go out in one round.
+	replicate chan struct{}
 }
 
 // New starts node me of an n-node cluster, sending RPCs through t, keeping
@@ -142,6 +147,7 @@ func New(me, n int, t Transport, p Persister, cfg Config, applyCh chan<- ApplyMs
 		applyCh:    applyCh,
 		nextIndex:  make([]uint64, n),
 		matchIndex: make([]uint64, n),
+		replicate:  make(chan struct{}, 1),
 	}
 	rf.applyCond = sync.NewCond(&rf.mu)
 	rf.mu.Lock()
@@ -235,6 +241,10 @@ func (rf *Raft) Start(command []byte) (index, term uint64, isLeader bool) {
 		return 0, rf.currentTerm, false
 	}
 	e := rf.appendEntry(append([]byte(nil), command...))
+	select {
+	case rf.replicate <- struct{}{}:
+	default: // a round is already due and will carry this entry
+	}
 	return e.Index, e.Term, true
 }
 
@@ -504,11 +514,11 @@ func (rf *Raft) stepDown(term uint64) {
 	rf.state = Follower
 }
 
-// replicateLoop sends AppendEntries to every peer each HeartbeatInterval
-// while the node is leader of term. Each message carries the entries that
-// peer is missing, or none if it is caught up, in which case it is just a
-// heartbeat asserting leadership so the peer does not start an election
-// (Raft §5.2–5.3).
+// replicateLoop sends AppendEntries to every peer each HeartbeatInterval,
+// and as soon as Start appends an entry, while the node is leader of term.
+// Each message carries the entries that peer is missing, or none if it is
+// caught up, in which case it is just a heartbeat asserting leadership so
+// the peer does not start an election (Raft §5.2–5.3).
 func (rf *Raft) replicateLoop(term uint64) {
 	t := time.NewTicker(rf.cfg.HeartbeatInterval)
 	defer t.Stop()
@@ -530,6 +540,7 @@ func (rf *Raft) replicateLoop(term uint64) {
 		case <-rf.ctx.Done():
 			return
 		case <-t.C:
+		case <-rf.replicate:
 		}
 	}
 }
