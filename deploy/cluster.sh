@@ -11,7 +11,8 @@
 #
 # Node N keeps its state in data/nodeN, logs to data/nodeN.log and records
 # its process id in data/nodeN.pid. Extra atlas-server flags can be passed
-# in ATLAS_SERVER_FLAGS, e.g. ATLAS_SERVER_FLAGS=-log-reads.
+# in ATLAS_SERVER_FLAGS, e.g. ATLAS_SERVER_FLAGS=-log-reads. With ATLAS_PPROF=1
+# node N serves net/http/pprof on localhost:606N.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -40,8 +41,12 @@ start_node() {
 		return
 	fi
 	mkdir -p "$DATA"
-	# shellcheck disable=SC2086 # ATLAS_SERVER_FLAGS holds several words
-	bin/atlas-server -id "$1" -peers "$PEERS" -dir "$DATA/node$1" ${ATLAS_SERVER_FLAGS:-} >>"$DATA/node$1.log" 2>&1 &
+	local flags=${ATLAS_SERVER_FLAGS:-}
+	if [[ ${ATLAS_PPROF:-} == 1 ]]; then
+		flags+=" -pprof localhost:$((6060 + $1))"
+	fi
+	# shellcheck disable=SC2086 # flags holds several words
+	bin/atlas-server -id "$1" -peers "$PEERS" -dir "$DATA/node$1" $flags >>"$DATA/node$1.log" 2>&1 &
 	echo $! >"$DATA/node$1.pid"
 	echo "node $1 started (pid $!, port $((BASE_PORT + $1)))"
 }

@@ -12,8 +12,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -28,6 +31,7 @@ func main() {
 	dir := flag.String("dir", "", "directory for this node's state")
 	timeout := flag.Duration("request-timeout", time.Second, "how long a client request may wait to commit")
 	logReads := flag.Bool("log-reads", false, "serve gets through the Raft log instead of ReadIndex (for comparison)")
+	pprofAddr := flag.String("pprof", "", "serve net/http/pprof on this address, e.g. localhost:6060")
 	flag.Parse()
 
 	addrs := strings.Split(*peers, ",")
@@ -38,6 +42,13 @@ func main() {
 	}
 
 	log.SetPrefix(fmt.Sprintf("node %d: ", *id))
+	if *pprofAddr != "" {
+		// Sample every contended lock and every blocking event, so the
+		// mutex and block profiles show where goroutines wait.
+		runtime.SetMutexProfileFraction(1)
+		runtime.SetBlockProfileRate(1)
+		go func() { log.Println(http.ListenAndServe(*pprofAddr, nil)) }()
+	}
 	n, err := node.Start(node.Config{
 		ID:    *id,
 		Addrs: addrs,
