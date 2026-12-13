@@ -54,19 +54,6 @@ func TestRestartKeepsOwnVote(t *testing.T) {
 	}
 }
 
-func TestRestartKeepsLeaderEntries(t *testing.T) {
-	p := NewMemPersister()
-	rf := newIdleNodeFrom(t, p)
-	rf.state, rf.currentTerm = Leader, 1
-	rf.Start([]byte("x"))
-	rf.Start([]byte("y"))
-
-	rf = newIdleNodeFrom(t, p)
-	if got := termsOf(rf.log); !slices.Equal(got, []uint64{1, 1}) || string(rf.log[2].Command) != "y" {
-		t.Fatalf("restarted leader's log = %+v, want x and y in term 1", rf.log)
-	}
-}
-
 func TestRestartKeepsTerm(t *testing.T) {
 	p := NewMemPersister()
 	rf := newIdleNodeFrom(t, p)

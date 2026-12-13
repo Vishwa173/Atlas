@@ -30,6 +30,7 @@ const pollInterval = 10 * time.Millisecond
 type cluster struct {
 	t          *testing.T
 	n          int
+	cfg        Config // every node's config; testConfig unless a test changes it before starting nodes
 	net        *Network
 	nodes      []*Raft
 	persisters []Persister
@@ -75,6 +76,7 @@ func newStoppedCluster(t *testing.T, n int) *cluster {
 	c := &cluster{
 		t:          t,
 		n:          n,
+		cfg:        testConfig,
 		net:        NewNetwork(n),
 		nodes:      make([]*Raft, n),
 		persisters: make([]Persister, n),
@@ -106,7 +108,7 @@ func (c *cluster) start(i int) {
 	c.mu.Unlock()
 	c.collectors.Go(func() { c.collect(i, applyCh) })
 
-	rf, err := New(i, c.n, c.net.Transport(i), c.persisters[i], testConfig, applyCh)
+	rf, err := New(i, c.n, c.net.Transport(i), c.persisters[i], c.cfg, applyCh)
 	if err != nil {
 		c.t.Fatalf("node %d: %v", i, err)
 	}

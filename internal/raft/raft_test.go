@@ -271,9 +271,8 @@ func TestLeaderAppendsNoOp(t *testing.T) {
 	if first == nil || first.Command != nil {
 		t.Fatalf("first entry of term %d = %+v, want a no-op", leader.currentTerm, first)
 	}
-	last := leader.lastEntry().Index
-	if got := leader.matchIndex[leader.me]; got != last {
-		t.Fatalf("leader matchIndex for itself = %d, want its last index %d", got, last)
+	if got, want := leader.matchIndex[leader.me], leader.durableIndex; got != want {
+		t.Fatalf("leader matchIndex for itself = %d, want its durable index %d", got, want)
 	}
 }
 
@@ -584,5 +583,40 @@ func TestFastBackup(t *testing.T) {
 				t.Fatalf("took %d rejections, want %d", rejections, tc.wantRejection)
 			}
 		})
+	}
+}
+
+func TestAppendEntriesArgsCapsBatch(t *testing.T) {
+	rf := newIdleNode(t)
+	rf.state, rf.currentTerm = Leader, 1
+	big := make([]byte, 1000)
+	for i := uint64(1); i <= 10; i++ {
+		cmd := make([]byte, 100)
+		if i == 5 {
+			cmd = big
+		}
+		rf.log = append(rf.log, Entry{Index: i, Term: 1, Command: cmd})
+	}
+	rf.cfg.MaxBatchBytes = 300 // two 100-byte entries with overhead, not three
+
+	for _, tc := range []struct {
+		next, wantFirst, wantLast uint64
+	}{
+		{1, 1, 2},
+		{3, 3, 4},  // stops before the 1000-byte entry
+		{5, 5, 5},  // an entry over the cap still goes out, alone
+		{9, 9, 10}, // the rest of the log
+		{11, 0, 0}, // caught up: a heartbeat
+	} {
+		rf.nextIndex[1] = tc.next
+		args := rf.appendEntriesArgs(1)
+		var first, last uint64
+		if n := len(args.Entries); n > 0 {
+			first, last = args.Entries[0].Index, args.Entries[n-1].Index
+		}
+		if first != tc.wantFirst || last != tc.wantLast || args.PrevLogIndex != tc.next-1 {
+			t.Errorf("next %d: prev %d, entries %d..%d, want prev %d, entries %d..%d",
+				tc.next, args.PrevLogIndex, first, last, tc.next-1, tc.wantFirst, tc.wantLast)
+		}
 	}
 }

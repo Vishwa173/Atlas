@@ -154,7 +154,7 @@ Tests live next to the code they test (`go test ./...`).
 
 ## Benchmarks
 
-Measured on one laptop (AMD Ryzen 7 7840HS, 16 threads, NVMe SSD with btrfs): 3
+Measured on one laptop on AC power (AMD Ryzen 7 7840HS, 16 threads, NVMe SSD with btrfs): 3
 `atlas-server` processes on localhost, driven by `atlas-cli bench` with 16 concurrent
 clients, 1000 keys and 100-byte values. Every write is fsynced to the Raft log on a
 majority before it is acknowledged.
@@ -162,19 +162,27 @@ majority before it is acknowledged.
 | Workload | Throughput | p50 | p99 |
 | --- | --- | --- | --- |
 | 100% reads (ReadIndex) | 36,800 ops/s | 0.39 ms | 1.0 ms |
-| 90% reads, 10% writes | 5,870 ops/s | reads 2.3 ms, writes 4.0 ms | reads 7.1 ms, writes 8.9 ms |
-| 100% writes | 930 ops/s | 15.9 ms | 30.7 ms |
+| 90% reads, 10% writes | 9,700 ops/s | reads 1.4 ms, writes 2.3 ms | reads 4.4 ms, writes 5.5 ms |
+| 100% writes | 6,250 ops/s | 2.5 ms | 4.4 ms |
+| 100% writes, 64 clients | 23,900 ops/s | 2.5 ms | 6.1 ms |
 
 | Comparison | Result |
 | --- | --- |
 | Reads: ReadIndex vs. through the log (100% reads) | 36,800 vs. 1,060 ops/s (**35×**); p50 0.39 ms vs. 12.6 ms |
+| Writes: group commit vs. one fsync per entry (100% writes) | 6,250 vs. 830 ops/s (**7.5×**); p50 2.5 ms vs. 19.2 ms |
 | Writes: send entries at once vs. on the 50 ms heartbeat | 930 vs. 320 ops/s; p50 15.9 ms vs. 49.9 ms |
 | Leader `kill -9` under load (3 runs) | clients stall 232–430 ms (median 284 ms), 0 failed requests |
 | Lookup of an absent key, 100K keys over several levels | 386 ns with Bloom filters vs. 5,344 ns without (**13.8×**) |
 | Write amplification, 215 MiB of puts | 4.2 random, 2.2 sequential |
 
-Writes are limited by one fsync per log entry on the leader (about 1 ms on this disk):
-batching fsyncs across entries (group commit) is the next optimization.
+Writes were first limited by one fsync per log entry, made while holding the Raft lock:
+profiling the leader with pprof showed 16 clients queued behind each ~1.1 ms fsync, and
+the followers did the same for every AppendEntries. Now the leader appends in memory and
+a flusher saves everything appended since its last sync at once, counting the leader
+toward a majority only for saved entries; each follower has at most one batch in
+flight (capped at 1 MiB, so a follower far behind catches up in a series of messages), so
+it too saves all the entries that arrived meanwhile in one sync. More clients
+mean bigger batches, so throughput grows with load while latency stays near one fsync.
 
 Reproduce:
 
@@ -182,6 +190,8 @@ Reproduce:
 deploy/cluster.sh start
 bin/atlas-cli bench -duration 10s -reads 0.9         # see bench -h for options
 (sleep 3; deploy/cluster.sh kill-leader) & bin/atlas-cli bench -duration 10s
+# to profile, start the cluster with ATLAS_PPROF=1: node N serves pprof on localhost:606N
+go tool pprof 'http://localhost:6060/debug/pprof/mutex?seconds=10'
 go test -run '^$' -bench DBGetAbsent ./internal/storage
 ```
 

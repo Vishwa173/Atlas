@@ -50,6 +50,12 @@ type Config struct {
 	// HeartbeatInterval is how often a leader contacts each follower. It must
 	// be well below ElectionTimeoutMin. Default: 50 ms.
 	HeartbeatInterval time.Duration
+
+	// MaxBatchBytes bounds the approximate size of the entries in one
+	// AppendEntries, so a follower far behind catches up in several
+	// messages rather than one too large for the transport. A message
+	// always carries at least one entry it needs. Default: 1 MiB.
+	MaxBatchBytes int
 }
 
 func (c Config) withDefaults() Config {
@@ -62,6 +68,9 @@ func (c Config) withDefaults() Config {
 	if c.HeartbeatInterval == 0 {
 		c.HeartbeatInterval = 50 * time.Millisecond
 	}
+	if c.MaxBatchBytes == 0 {
+		c.MaxBatchBytes = 1 << 20
+	}
 	return c
 }
 
@@ -73,6 +82,13 @@ var debug = os.Getenv("RAFT_DEBUG") != ""
 // All fields below mu are guarded by it. No method holds mu while sending an
 // RPC: replies are handled by re-acquiring mu and re-checking that the term
 // and role they were sent under still hold.
+//
+// The leader appends new entries in memory and a flusher goroutine saves
+// them in batches, one sync for every entry appended since the last one
+// (group commit). Every other change is saved before the node acts on it.
+// persistMu orders all saves: it is taken while holding mu, and mu is never
+// taken while holding it, so the saved records follow the order of the
+// changes in memory even though the flusher writes without holding mu.
 type Raft struct {
 	me        int
 	n         int
@@ -83,14 +99,27 @@ type Raft struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
+	persistMu sync.Mutex // serializes persister.Save; see above
+	persister Persister
+
+	// flush wakes the flusher to save entries after durableIndex. It holds
+	// at most one wake-up, so entries appended during a save go out together
+	// in the next one.
+	flush chan struct{}
+
 	mu sync.Mutex
 
-	// Persistent state (Figure 2). Every change is saved through persister
-	// before the node acts on it or replies to a peer.
+	// Persistent state (Figure 2). Term and vote are saved before the node
+	// acts on them; log entries before they count toward a majority or are
+	// acknowledged to a leader.
 	currentTerm uint64
 	votedFor    int
 	log         []Entry // log[0] is a sentinel with Index 0 and Term 0
-	persister   Persister
+
+	// durableIndex is the last log index saved by persister. Entries after
+	// it are only in memory and are lost if the node crashes. It is not
+	// itself saved: after a restart every entry loaded is durable.
+	durableIndex uint64
 
 	state            State
 	leaderID         int
@@ -107,9 +136,16 @@ type Raft struct {
 
 	// Leader state (Figure 2), reinitialized on every election win. Both
 	// are indexed by node id; the leader's own slot in matchIndex tracks its
-	// last log index so it counts itself toward a majority.
+	// durableIndex, so it counts itself toward a majority only for entries
+	// it has saved.
 	nextIndex  []uint64 // index of the next entry to send to each node
 	matchIndex []uint64 // highest index known to be replicated on each node
+
+	// inflight counts each peer's AppendEntries sent in this term and not
+	// yet answered. New entries go to a peer only when it has none, and the
+	// next batch leaves when the reply comes back, so a follower saves the
+	// entries appended meanwhile in one sync instead of one per message.
+	inflight []int
 
 	// replicate wakes the leader's replicateLoop to send new entries at
 	// once rather than at the next heartbeat. It holds at most one wake-up,
@@ -141,14 +177,17 @@ func New(me, n int, t Transport, p Persister, cfg Config, applyCh chan<- ApplyMs
 		votedFor:    saved.VotedFor,
 		log:         entries,
 		persister:   p,
+		flush:       make(chan struct{}, 1),
 		state:       Follower,
 		leaderID:    none,
 
 		applyCh:    applyCh,
 		nextIndex:  make([]uint64, n),
 		matchIndex: make([]uint64, n),
+		inflight:   make([]int, n),
 		replicate:  make(chan struct{}, 1),
 	}
+	rf.durableIndex = rf.lastEntry().Index
 	rf.applyCond = sync.NewCond(&rf.mu)
 	rf.mu.Lock()
 	rf.resetElectionTimer()
@@ -156,16 +195,87 @@ func New(me, n int, t Transport, p Persister, cfg Config, applyCh chan<- ApplyMs
 
 	rf.wg.Go(rf.ticker)
 	rf.wg.Go(rf.applier)
+	rf.wg.Go(rf.flusher)
 	return rf, nil
 }
 
-// persist saves u and returns only once it is durable. A node that cannot
-// save its state must not keep running: it could forget a vote or lose
-// entries it acknowledged, so persist panics rather than continue.
-// Caller holds mu.
+// persist saves u and returns only once it is durable. A term or vote is
+// saved together with any entries not yet saved.
+//
+// Only a leader appends without saving, and a leader stops leading only by
+// moving to a higher term, which it saves here. So a node that is not
+// leader of its current term holds no unsaved entries: everything a
+// follower acknowledges to a leader is durable, and entries it saves follow
+// a saved log without a gap. Afterwards durableIndex is the last entry
+// saved; a caller that saves entries must make rf.log match them before
+// releasing mu. Caller holds mu.
 func (rf *Raft) persist(u Update) {
+	if len(u.Entries) == 0 && rf.durableIndex < rf.lastEntry().Index {
+		u.Entries = slices.Clone(rf.log[rf.durableIndex+1:])
+	}
+	rf.persistMu.Lock()
+	rf.save(u)
+	rf.persistMu.Unlock()
+	if n := len(u.Entries); n > 0 {
+		rf.setDurable(u.Entries[n-1].Index)
+	}
+}
+
+// save writes u through the persister. A node that cannot save its state
+// must not keep running: it could forget a vote or lose entries it
+// acknowledged, so save panics rather than continue. Caller holds
+// persistMu.
+func (rf *Raft) save(u Update) {
 	if err := rf.persister.Save(u); err != nil {
 		log.Panicf("raft: node %d: cannot persist state: %v", rf.me, err)
+	}
+}
+
+// setDurable records that the log is saved through index. A leader counts
+// itself toward a majority for those entries, which may commit them.
+// Caller holds mu.
+func (rf *Raft) setDurable(index uint64) {
+	rf.durableIndex = index
+	if rf.state == Leader {
+		rf.matchIndex[rf.me] = index
+		rf.advanceCommitIndex()
+	}
+}
+
+// flusher saves the entries the leader appended since the last save, all
+// with one sync, until the node stops. It writes without holding mu, so
+// Start, heartbeats and replies are not held up by the disk; it takes
+// persistMu before releasing mu, so no other save can come between taking
+// the entries and writing them.
+func (rf *Raft) flusher() {
+	for {
+		select {
+		case <-rf.ctx.Done():
+			return
+		case <-rf.flush:
+		}
+		rf.mu.Lock()
+		if rf.durableIndex >= rf.lastEntry().Index {
+			rf.mu.Unlock()
+			continue
+		}
+		entries := slices.Clone(rf.log[rf.durableIndex+1:])
+		rf.persistMu.Lock()
+		rf.mu.Unlock()
+
+		rf.save(Update{Entries: entries})
+		rf.persistMu.Unlock()
+
+		// While saving, the log may have been cut by a new leader and saved
+		// again by persist, which already moved durableIndex. The saved
+		// entries still stand only if the log holds the last of them with
+		// the same term: by Log Matching it then holds all of them.
+		rf.mu.Lock()
+		last := entries[len(entries)-1]
+		if last.Index > rf.durableIndex && last.Index <= rf.lastEntry().Index && rf.log[last.Index].Term == last.Term {
+			rf.setDurable(last.Index)
+		}
+		rf.mu.Unlock()
 	}
 }
 
@@ -337,18 +447,21 @@ func (rf *Raft) ReadIndex(ctx context.Context) (uint64, error) {
 }
 
 // appendEntry appends command to the leader's log in the current term and
-// returns the new entry. Caller holds mu and is leader.
+// returns the new entry. The entry is not yet saved: the flusher saves it,
+// and only then does the leader count itself as holding it. Caller holds mu
+// and is leader.
 func (rf *Raft) appendEntry(command []byte) Entry {
 	e := Entry{
 		Index:   rf.lastEntry().Index + 1,
 		Term:    rf.currentTerm,
 		Command: command,
 	}
-	rf.persist(Update{Entries: []Entry{e}})
 	rf.log = append(rf.log, e)
-	rf.matchIndex[rf.me] = e.Index
 	rf.logf("appends entry %d", e.Index)
-	rf.advanceCommitIndex() // a one-node cluster is its own majority
+	select {
+	case rf.flush <- struct{}{}:
+	default: // a save is already due and will include this entry
+	}
 	return e
 }
 
@@ -474,12 +587,15 @@ func (rf *Raft) becomeLeader() {
 
 	// Assume every follower already matches the leader's log; the first
 	// AppendEntries that fails its consistency check walks nextIndex back.
-	// matchIndex starts at 0 because nothing is known to be replicated yet.
+	// matchIndex starts at 0 because nothing is known to be replicated yet,
+	// except on the leader itself, which holds its saved entries.
 	next := rf.lastEntry().Index + 1
 	for i := range rf.n {
 		rf.nextIndex[i] = next
 		rf.matchIndex[i] = 0
+		rf.inflight[i] = 0
 	}
+	rf.matchIndex[rf.me] = rf.durableIndex
 
 	// A leader may commit only entries from its own term (Raft §5.4.2), so
 	// it appends an empty one at once: when that commits, every earlier
@@ -515,13 +631,16 @@ func (rf *Raft) stepDown(term uint64) {
 }
 
 // replicateLoop sends AppendEntries to every peer each HeartbeatInterval,
-// and as soon as Start appends an entry, while the node is leader of term.
-// Each message carries the entries that peer is missing, or none if it is
-// caught up, in which case it is just a heartbeat asserting leadership so
-// the peer does not start an election (Raft §5.2–5.3).
+// while the node is leader of term, and to every idle peer as soon as Start
+// appends an entry. Each message carries the entries that peer is missing,
+// or none if it is caught up, in which case it is just a heartbeat
+// asserting leadership so the peer does not start an election
+// (Raft §5.2–5.3). Heartbeats go out even to busy peers, so a lost message
+// delays a peer by at most one interval.
 func (rf *Raft) replicateLoop(term uint64) {
 	t := time.NewTicker(rf.cfg.HeartbeatInterval)
 	defer t.Stop()
+	heartbeat := true
 	for {
 		rf.mu.Lock()
 		if rf.state != Leader || rf.currentTerm != term {
@@ -529,9 +648,8 @@ func (rf *Raft) replicateLoop(term uint64) {
 			return
 		}
 		for peer := range rf.n {
-			if peer != rf.me {
-				args := rf.appendEntriesArgs(peer)
-				rf.wg.Go(func() { rf.sendAppendEntries(peer, args) })
+			if peer != rf.me && (heartbeat || rf.inflight[peer] == 0) {
+				rf.sendTo(peer)
 			}
 		}
 		rf.mu.Unlock()
@@ -540,36 +658,68 @@ func (rf *Raft) replicateLoop(term uint64) {
 		case <-rf.ctx.Done():
 			return
 		case <-t.C:
+			heartbeat = true
 		case <-rf.replicate:
+			heartbeat = false
 		}
 	}
 }
 
-// appendEntriesArgs builds the AppendEntries for peer: every entry from
-// nextIndex[peer] on, anchored at the entry just before them. Entries is a
-// copy, so the message is unaffected by later changes to the log. Caller
-// holds mu and is leader.
+// sendTo sends peer an AppendEntries with every entry it is missing.
+// Caller holds mu and is leader.
+func (rf *Raft) sendTo(peer int) {
+	args := rf.appendEntriesArgs(peer)
+	rf.inflight[peer]++
+	rf.wg.Go(func() { rf.sendAppendEntries(peer, args) })
+}
+
+// entryOverhead approximates the bytes an entry takes in a message
+// besides its command: index, term and framing.
+const entryOverhead = 32
+
+// appendEntriesArgs builds the AppendEntries for peer: the entries from
+// nextIndex[peer] on, up to MaxBatchBytes, anchored at the entry just
+// before them. Entries is a copy, so the message is unaffected by later
+// changes to the log. Caller holds mu and is leader.
 func (rf *Raft) appendEntriesArgs(peer int) *AppendEntriesArgs {
 	prev := rf.log[rf.nextIndex[peer]-1]
+	end, size := prev.Index+1, 0
+	for end <= rf.lastEntry().Index {
+		size += len(rf.log[end].Command) + entryOverhead
+		if size > rf.cfg.MaxBatchBytes && end > prev.Index+1 {
+			break
+		}
+		end++
+	}
 	return &AppendEntriesArgs{
 		Term:         rf.currentTerm,
 		LeaderID:     rf.me,
 		PrevLogIndex: prev.Index,
 		PrevLogTerm:  prev.Term,
-		Entries:      slices.Clone(rf.log[prev.Index+1:]),
+		Entries:      slices.Clone(rf.log[prev.Index+1 : end]),
 		LeaderCommit: rf.commitIndex,
 	}
 }
 
-// sendAppendEntries sends args to peer and handles the reply.
+// sendAppendEntries sends args to peer and handles the reply. If that
+// leaves the peer idle and still missing entries, because more were
+// appended or the batch was capped, the next batch goes out at once. A failed send waits for the next heartbeat instead, so an
+// unreachable peer is not retried in a tight loop.
 func (rf *Raft) sendAppendEntries(peer int, args *AppendEntriesArgs) {
 	reply, err := rf.transport.AppendEntries(rf.ctx, peer, args)
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if rf.currentTerm == args.Term {
+		rf.inflight[peer]--
+	}
 	if err != nil {
 		return
 	}
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
 	rf.handleAppendEntriesReply(peer, args, reply)
+	if rf.state == Leader && rf.currentTerm == args.Term && rf.inflight[peer] == 0 &&
+		rf.nextIndex[peer] <= rf.lastEntry().Index {
+		rf.sendTo(peer)
+	}
 }
 
 // handleAppendEntriesReply updates the leader's view of peer's log from its
@@ -733,11 +883,10 @@ func (rf *Raft) appendFromLeader(entries []Entry) {
 			if e.Index <= rf.commitIndex {
 				log.Panicf("raft: node %d: leader overwrites committed entry %d", rf.me, e.Index)
 			}
-			rf.log = rf.log[:e.Index]
 		}
 		// One record replaces any cut entries and adds the new ones.
 		rf.persist(Update{Entries: entries[i:]})
-		rf.log = append(rf.log, entries[i:]...)
+		rf.log = append(rf.log[:e.Index], entries[i:]...)
 		rf.logf("log now ends at %d", rf.lastEntry().Index)
 		return
 	}

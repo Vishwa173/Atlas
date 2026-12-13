@@ -115,6 +115,42 @@ func TestFollowerRejoins(t *testing.T) {
 	c.one([]byte("after"), 5)
 }
 
+func TestFarBehindFollowerCatchesUpInBatches(t *testing.T) {
+	c := newStoppedCluster(t, 3)
+	c.cfg.MaxBatchBytes = 1 << 10 // about 20 of these entries per message
+	for i := range 3 {
+		c.persisters[i] = NewMemPersister()
+		c.start(i)
+	}
+	leader := c.checkOneLeader()
+	c.one([]byte("first"), 3)
+
+	// The follower misses 1000 entries, about 50 capped messages' worth.
+	behind := (leader + 1) % 3
+	c.disconnect(behind)
+	c.submit(leader, "missed", 999)
+	last := c.one([]byte("missed-999"), 2)
+
+	// Each reply sends the next batch at once, so catching up takes far
+	// less than one heartbeat per batch (50 × 50 ms).
+	c.connect(behind)
+	start := time.Now()
+	for {
+		c.checkApplied()
+		c.mu.Lock()
+		_, ok := c.applied[behind][last]
+		c.mu.Unlock()
+		if ok {
+			break
+		}
+		if time.Since(start) > 20*testConfig.HeartbeatInterval {
+			t.Fatalf("follower not caught up to index %d after %v", last, time.Since(start))
+		}
+		time.Sleep(pollInterval)
+	}
+	t.Logf("follower 1000 entries behind caught up in %v", time.Since(start).Round(time.Millisecond))
+}
+
 func TestDeposedLeaderEntriesReplaced(t *testing.T) {
 	c := newCluster(t, 3)
 	leader1 := c.checkOneLeader()
