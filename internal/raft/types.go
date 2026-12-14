@@ -49,11 +49,43 @@ type AppendEntriesReply struct {
 	XLen   uint64 // index just past the follower's last entry
 }
 
-// ApplyMsg delivers one committed entry to the state machine. Entries arrive
-// in log order with no gaps, each exactly once per node lifetime. A nil
-// Command is a leader's no-op and has nothing to apply.
+// InstallSnapshotArgs carries one chunk of the leader's state to a follower
+// that needs entries the leader has compacted away (Raft §7). A snapshot's
+// chunks are sent in order, numbered from 0; Done marks the last.
+type InstallSnapshotArgs struct {
+	Term              uint64 // leader's term
+	LeaderID          int    // so the follower can redirect clients
+	LastIncludedIndex uint64 // the snapshot reflects every entry through this index
+	LastIncludedTerm  uint64 // term of that entry
+	Chunk             uint64 // position of this chunk in the snapshot, from 0
+	Data              []byte // chunk contents, opaque to Raft
+	Done              bool   // true for the last chunk
+}
+
+// InstallSnapshotReply is a follower's answer to InstallSnapshotArgs.
+type InstallSnapshotReply struct {
+	Term uint64 // responder's current term, for the leader to update itself
+	// Success means the chunk was stored, or for the last chunk that the
+	// snapshot was installed. Otherwise the leader starts over from chunk 0.
+	Success bool
+	// CaughtUp means the follower already holds every entry the snapshot
+	// reflects, so the leader can stop sending it.
+	CaughtUp bool
+}
+
+// ApplyMsg delivers one committed entry, or a snapshot, to the state
+// machine. Entries arrive in log order with no gaps, each exactly once per
+// node lifetime. A nil Command is a leader's no-op and has nothing to apply.
+//
+// If Snapshot is set, the message carries no entry: the service must replace
+// its state with the snapshot it received through Snapshotter.ReceiveChunk,
+// which reflects every entry through Index (whose term is Term), and then
+// send the outcome on Installed. Entries after Index follow.
 type ApplyMsg struct {
 	Index   uint64
 	Term    uint64
 	Command []byte
+
+	Snapshot  bool
+	Installed chan<- error
 }

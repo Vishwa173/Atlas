@@ -74,6 +74,7 @@ A write flows through the system like this:
 | Persistence | Term, vote and entries in one checksummed append-only log, fsynced before replying |
 | Reads | Through the log, and via ReadIndex |
 | Log compaction | The LSM itself is the snapshot: it stores the applied index with each write, so after a sync the Raft log is cut and `raft.log` rewritten (temp file, fsync, rename) |
+| InstallSnapshot | A follower behind the compacted log is sent the leader's DB as of one applied index, streamed in 1 MiB chunks from an LSM snapshot; it builds a fresh DB beside its own and swaps it in by directory rename, recovering a swap cut short by a crash |
 
 ## Project layout
 
@@ -212,7 +213,7 @@ go test -run '^$' -bench DBGetAbsent ./internal/storage
 - [x] ReadIndex reads
 - [x] Benchmarks
 - [x] Raft log compaction
-- [ ] `InstallSnapshot` for followers behind the compacted log
+- [x] `InstallSnapshot` for followers behind the compacted log
 
 ## References
 

@@ -41,7 +41,6 @@ type Node struct {
 	grpc      *grpc.Server
 	lis       net.Listener
 	kv        *kv.Server
-	db        *storage.DB
 	persister *raft.FilePersister
 	peers     *transport.RaftClient
 	served    chan error
@@ -67,9 +66,6 @@ func Start(cfg Config) (_ *Node, err error) {
 			return nil, err
 		}
 	}
-	if n.db, err = storage.Open(dataDir, cfg.Storage); err != nil {
-		return nil, err
-	}
 	if n.persister, err = raft.OpenFilePersister(raftDir); err != nil {
 		return nil, err
 	}
@@ -83,7 +79,7 @@ func Start(cfg Config) (_ *Node, err error) {
 			return nil, err
 		}
 	}
-	if n.kv, err = kv.NewServer(cfg.ID, len(cfg.Addrs), n.peers, n.persister, n.db, cfg.KV); err != nil {
+	if n.kv, err = kv.NewServer(cfg.ID, len(cfg.Addrs), n.peers, n.persister, dataDir, cfg.Storage, cfg.KV); err != nil {
 		return nil, err
 	}
 
@@ -104,11 +100,6 @@ func (n *Node) KV() *kv.Server {
 	return n.kv
 }
 
-// DB returns the node's storage engine.
-func (n *Node) DB() *storage.DB {
-	return n.db
-}
-
 // Close stops serving, then stops Raft and closes the node's files. Pending
 // client requests fail.
 func (n *Node) Close() error {
@@ -126,7 +117,7 @@ func (n *Node) Close() error {
 func (n *Node) closeResources() error {
 	var errs []error
 	if n.kv != nil {
-		n.kv.Close()
+		errs = append(errs, n.kv.Close())
 	} else if n.lis != nil {
 		errs = append(errs, n.lis.Close())
 	}
@@ -135,9 +126,6 @@ func (n *Node) closeResources() error {
 	}
 	if n.persister != nil {
 		errs = append(errs, n.persister.Close())
-	}
-	if n.db != nil {
-		errs = append(errs, n.db.Close())
 	}
 	return errors.Join(errs...)
 }

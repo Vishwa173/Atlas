@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -35,10 +36,9 @@ type Config struct {
 	LogReads bool
 	// CompactEntries, if positive, discards the Raft log through the
 	// applied index each time that many entries have been applied since the
-	// last time, after making the DB durable through it. Default: 0, never.
-	// A peer that falls behind the leader's compacted log can be brought up
-	// to date only by sending it the leader's state, which is not yet
-	// implemented, so enable it only where every node stays connected.
+	// last time, after making the DB durable through it. A peer that then
+	// needs discarded entries is sent the leader's DB instead. Default: 0,
+	// never.
 	CompactEntries uint64
 }
 
@@ -50,11 +50,29 @@ type Config struct {
 //
 // Every node applies every committed entry, but only the leader answers
 // clients: a follower's Submit returns ErrWrongLeader.
+//
+// The server owns its DB. A follower too far behind the leader's compacted
+// log receives the leader's DB as a snapshot and replaces its own with it.
 type Server struct {
-	rf       *raft.Raft
-	sm       *stateMachine // used only by applyLoop
-	db       *storage.DB
-	applyCh  chan raft.ApplyMsg
+	rf      *raft.Raft
+	dir     string
+	opts    storage.Options
+	applyCh chan raft.ApplyMsg
+
+	// stateMu is held by applyLoop while it changes the state machine, and
+	// by openSnapshot, which so sees the DB exactly as of sm.applied. sm is
+	// otherwise used only by applyLoop.
+	stateMu sync.Mutex
+	sm      *stateMachine
+
+	// dbMu guards db, which applyLoop replaces when it installs a snapshot.
+	dbMu sync.RWMutex
+	db   *storage.DB
+
+	// recvMu guards recv, the snapshot being received from a leader.
+	recvMu sync.Mutex
+	recv   *snapshotReceiver
+
 	timeout  time.Duration
 	logReads bool
 	wg       sync.WaitGroup
@@ -74,6 +92,8 @@ type Server struct {
 	waiters map[uint64]*waiter
 	// applied is the index of the last entry applied to the DB.
 	applied uint64
+	// snapshots counts the snapshots installed from a leader.
+	snapshots int
 	// reads holds Gets waiting for applied to reach their read index.
 	reads []readWaiter
 	// err, once set, is returned by every later Submit: ErrStopped after
@@ -95,18 +115,31 @@ type readWaiter struct {
 }
 
 // NewServer starts node me of an n-node service. Raft sends RPCs through t
-// and keeps its state in p; applied requests go to db, which must stay open
-// until Close returns and is not closed by it. The caller must route peers'
-// RPCs to Raft().
-func NewServer(me, n int, t raft.Transport, p raft.Persister, db *storage.DB, cfg Config) (*Server, error) {
+// and keeps its state in p; applied requests go to the DB in dir, opened
+// with opts, which the server keeps until Close. Snapshots are received
+// beside it, in dir.snap. The caller must route peers' RPCs to Raft().
+func NewServer(me, n int, t raft.Transport, p raft.Persister, dir string, opts storage.Options, cfg Config) (*Server, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := recoverSnapshotDirs(dir); err != nil {
+		return nil, err
+	}
+	db, err := storage.Open(dir, opts)
+	if err != nil {
+		return nil, err
+	}
 	sm, err := newStateMachine(db)
 	if err != nil {
+		db.Close()
 		return nil, err
 	}
 	if cfg.RequestTimeout == 0 {
 		cfg.RequestTimeout = time.Second
 	}
 	s := &Server{
+		dir:      dir,
+		opts:     opts,
 		sm:       sm,
 		db:       db,
 		applyCh:  make(chan raft.ApplyMsg),
@@ -120,8 +153,10 @@ func NewServer(me, n int, t raft.Transport, p raft.Persister, db *storage.DB, cf
 		waiters: make(map[uint64]*waiter),
 		applied: sm.applied,
 	}
+	cfg.Raft.Snapshotter = snapshotter{s}
 	s.rf, err = raft.New(me, n, t, p, cfg.Raft, s.applyCh)
 	if err != nil {
+		db.Close()
 		return nil, err
 	}
 	s.wg.Go(s.applyLoop)
@@ -130,18 +165,29 @@ func NewServer(me, n int, t raft.Transport, p raft.Persister, db *storage.DB, cf
 
 // Status describes a server's view of the cluster.
 type Status struct {
-	Term     uint64
-	IsLeader bool
-	Applied  uint64 // index of the last log entry applied to the DB
+	Term      uint64
+	IsLeader  bool
+	Applied   uint64 // index of the last log entry applied to the DB
+	Snapshots int    // snapshots installed from a leader since the server started
 }
 
 // Status returns the server's current term, whether it believes it is the
-// leader, and how far it has applied the log.
+// leader, how far it has applied the log, and how many snapshots it has
+// installed.
 func (s *Server) Status() Status {
 	term, isLeader := s.rf.State()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Status{Term: term, IsLeader: isLeader, Applied: s.applied}
+	return Status{Term: term, IsLeader: isLeader, Applied: s.applied, Snapshots: s.snapshots}
+}
+
+// LocalGet reads key from this node's own DB, bypassing Raft: the value may
+// be stale, or missing on a follower that has not caught up. It is for
+// tests and debugging; clients use Submit.
+func (s *Server) LocalGet(key []byte) ([]byte, error) {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	return s.db.Get(key)
 }
 
 // Raft returns the server's Raft node, which handles RPCs from its peers.
@@ -223,7 +269,15 @@ func (s *Server) applyLoop() {
 		case <-s.quit:
 			return
 		}
+		if msg.Snapshot {
+			if !s.applySnapshot(msg) {
+				return
+			}
+			continue
+		}
+		s.stateMu.Lock()
 		res, err := s.sm.apply(msg.Index, msg.Command)
+		s.stateMu.Unlock()
 
 		s.mu.Lock()
 		if err != nil {
@@ -243,8 +297,10 @@ func (s *Server) applyLoop() {
 		}
 		s.mu.Unlock()
 
-		if s.compactEntries > 0 && s.sm.applied >= s.compacted+s.compactEntries {
+		if s.compactEntries > 0 && msg.Index >= s.compacted+s.compactEntries {
+			s.stateMu.Lock()
 			index, err := s.sm.checkpoint()
+			s.stateMu.Unlock()
 			if err != nil {
 				s.mu.Lock()
 				s.failLocked(fmt.Errorf("kv: checkpoint: %w", err))
@@ -255,6 +311,42 @@ func (s *Server) applyLoop() {
 			s.compacted = index
 		}
 	}
+}
+
+// applySnapshot installs the snapshot msg announces and reports the outcome
+// to Raft. It reports false if the server can no longer apply entries. A
+// missing snapshot is not such a failure: one being received replaced it,
+// and the leader will send it again.
+func (s *Server) applySnapshot(msg raft.ApplyMsg) bool {
+	s.stateMu.Lock()
+	err := s.installSnapshot(msg.Index)
+	s.stateMu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer func() { msg.Installed <- err }()
+	if errors.Is(err, errNoSnapshot) {
+		return true
+	}
+	if err != nil {
+		s.failLocked(fmt.Errorf("kv: install snapshot: %w", err))
+		return false
+	}
+	s.applied = msg.Index
+	s.compacted = msg.Index
+	s.snapshots++
+	s.wakeReadsLocked()
+	// Entries through the snapshot's index will not be delivered. Their
+	// requests committed on the leader that sent it, or were replaced
+	// there; this node cannot tell which, so it reports a lost leadership
+	// and the client retries, which deduplication makes safe.
+	for index, w := range s.waiters {
+		if index <= msg.Index {
+			w.done <- Result{Err: ErrWrongLeader}
+			delete(s.waiters, index)
+		}
+	}
+	return true
 }
 
 // failLocked records err as the server's terminal error, if none is set,
@@ -321,7 +413,7 @@ func (s *Server) read(ctx context.Context, key []byte) ([]byte, error) {
 		s.mu.Unlock()
 	}
 
-	v, err := s.db.Get(key)
+	v, err := s.LocalGet(key)
 	switch {
 	case err == nil:
 		return v, nil
@@ -344,10 +436,11 @@ func (s *Server) wakeReadsLocked() {
 	})
 }
 
-// Close stops the server and its Raft node and fails pending requests with
-// ErrStopped. The caller should first stop routing RPCs to Raft(). It does
-// not close the DB. Closing a server twice has no effect.
-func (s *Server) Close() {
+// Close stops the server and its Raft node, fails pending requests with
+// ErrStopped, and closes the DB. The caller should first stop routing RPCs
+// to Raft(). Closing a server twice has no effect.
+func (s *Server) Close() error {
+	var err error
 	s.close.Do(func() {
 		// Refuse new requests first: Submit checks err and calls Start under
 		// mu, so no Start reaches the node once it begins to stop.
@@ -362,5 +455,13 @@ func (s *Server) Close() {
 		s.mu.Lock()
 		s.failLocked(ErrStopped)
 		s.mu.Unlock()
+
+		s.recvMu.Lock()
+		s.discardReceiverLocked()
+		s.recvMu.Unlock()
+		s.dbMu.Lock()
+		err = s.db.Close()
+		s.dbMu.Unlock()
 	})
+	return err
 }

@@ -13,6 +13,7 @@ type echoHandler struct {
 	votes   atomic.Int64
 	appends atomic.Int64
 	lastAE  atomic.Pointer[AppendEntriesArgs]
+	lastIS  atomic.Pointer[InstallSnapshotArgs]
 }
 
 func (h *echoHandler) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
@@ -24,6 +25,11 @@ func (h *echoHandler) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntrie
 	h.appends.Add(1)
 	h.lastAE.Store(args)
 	return &AppendEntriesReply{Term: args.Term, Success: true}
+}
+
+func (h *echoHandler) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply {
+	h.lastIS.Store(args)
+	return &InstallSnapshotReply{Term: args.Term, Success: true}
 }
 
 func newTestNetwork(n int) (*Network, []*echoHandler) {
@@ -341,5 +347,18 @@ func TestNetworkPartition(t *testing.T) {
 				t.Errorf("%d -> %d not delivered after Heal", from, to)
 			}
 		}
+	}
+}
+
+func TestNetworkCopiesSnapshotData(t *testing.T) {
+	net, hs := newTestNetwork(2)
+	data := []byte("chunk")
+	args := &InstallSnapshotArgs{Term: 1, Data: data, Done: true}
+	if _, err := net.Transport(0).InstallSnapshot(context.Background(), 1, args); err != nil {
+		t.Fatal(err)
+	}
+	data[0] = 'X'
+	if got := hs[1].lastIS.Load(); string(got.Data) != "chunk" || got == args {
+		t.Fatalf("handler saw %q; want its own copy of the data", got.Data)
 	}
 }

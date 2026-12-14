@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,11 +21,18 @@ type testCluster struct {
 	addrs []string
 	dirs  []string
 	nodes []*Node // nil while stopped
+	cfg   kv.Config
 }
 
 func newTestCluster(t *testing.T, n int) *testCluster {
 	t.Helper()
-	c := &testCluster{t: t, addrs: make([]string, n), dirs: make([]string, n), nodes: make([]*Node, n)}
+	return newTestClusterWith(t, n, kv.Config{RequestTimeout: 500 * time.Millisecond})
+}
+
+// newTestClusterWith is newTestCluster with every node's KV configured by cfg.
+func newTestClusterWith(t *testing.T, n int, cfg kv.Config) *testCluster {
+	t.Helper()
+	c := &testCluster{t: t, addrs: make([]string, n), dirs: make([]string, n), nodes: make([]*Node, n), cfg: cfg}
 	listeners := make([]net.Listener, n)
 	for i := range n {
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -54,7 +62,7 @@ func (c *testCluster) start(i int, lis net.Listener) {
 		Addrs:    c.addrs,
 		Dir:      c.dirs[i],
 		Listener: lis,
-		KV:       kv.Config{RequestTimeout: 500 * time.Millisecond},
+		KV:       c.cfg,
 	})
 	if err != nil {
 		c.t.Fatalf("node %d: %v", i, err)
@@ -109,7 +117,7 @@ func (c *testCluster) waitValue(i int, key, want string) {
 	var got []byte
 	var err error
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if got, err = c.nodes[i].DB().Get([]byte(key)); err == nil && string(got) == want {
+		if got, err = c.nodes[i].KV().LocalGet([]byte(key)); err == nil && string(got) == want {
 			return
 		}
 	}
@@ -247,5 +255,35 @@ func TestStatusReportsOneLeader(t *testing.T) {
 	}
 	if leaders != 1 {
 		t.Fatalf("%d nodes report leading, want 1", leaders)
+	}
+}
+
+// TestClusterSnapshotOverGRPC stops a follower while the others write
+// enough to compact their logs past it, then restarts it: it can catch up
+// only through a snapshot sent over gRPC, in several chunks.
+func TestClusterSnapshotOverGRPC(t *testing.T) {
+	c := newTestClusterWith(t, 3, kv.Config{RequestTimeout: 500 * time.Millisecond, CompactEntries: 20})
+	ck := c.clerk()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	f := (c.leader() + 1) % 3
+	c.stop(f)
+	value := strings.Repeat("v", 16<<10)
+	const keys = 150
+	for i := range keys {
+		if err := ck.Put(ctx, fmt.Appendf(nil, "k%03d", i), []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.start(f, nil)
+	c.waitValue(f, fmt.Sprintf("k%03d", keys-1), value)
+	if n := c.nodes[f].KV().Status().Snapshots; n == 0 {
+		t.Fatal("restarted node caught up without a snapshot")
+	}
+	for i := range keys {
+		if v, err := c.nodes[f].KV().LocalGet(fmt.Appendf(nil, "k%03d", i)); err != nil || string(v) != value {
+			t.Fatalf("k%03d = %d bytes, %v", i, len(v), err)
+		}
 	}
 }

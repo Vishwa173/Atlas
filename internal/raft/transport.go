@@ -10,6 +10,7 @@ import "context"
 type Transport interface {
 	RequestVote(ctx context.Context, peer int, args *RequestVoteArgs) (*RequestVoteReply, error)
 	AppendEntries(ctx context.Context, peer int, args *AppendEntriesArgs) (*AppendEntriesReply, error)
+	InstallSnapshot(ctx context.Context, peer int, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
 }
 
 // Handler is the receiving side of a Transport: the RPC handlers a node
@@ -17,4 +18,5 @@ type Transport interface {
 type Handler interface {
 	HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply
 	HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
+	HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply
 }

@@ -59,9 +59,9 @@ func TestServerReplicates(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Followers apply on a later heartbeat.
-	for i, db := range c.dbs {
+	for i, s := range c.servers {
 		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			v, err := db.Get([]byte("a"))
+			v, err := s.LocalGet([]byte("a"))
 			if err == nil && string(v) == "1" {
 				break
 			}
@@ -132,7 +132,7 @@ func TestServerDeposedLeaderAnswersWrongLeader(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("old leader's request never answered")
 	}
-	if _, err := c.dbs[old].Get([]byte("a")); !errors.Is(err, storage.ErrNotFound) {
+	if _, err := c.servers[old].LocalGet([]byte("a")); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("lost write applied on the old leader: %v", err)
 	}
 }

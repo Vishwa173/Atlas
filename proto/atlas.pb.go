@@ -961,6 +961,158 @@ func (x *AppendEntriesResponse) GetXLen() uint64 {
 	return 0
 }
 
+type InstallSnapshotRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Term              uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	LeaderId          int32                  `protobuf:"varint,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	LastIncludedIndex uint64                 `protobuf:"varint,3,opt,name=last_included_index,json=lastIncludedIndex,proto3" json:"last_included_index,omitempty"`
+	LastIncludedTerm  uint64                 `protobuf:"varint,4,opt,name=last_included_term,json=lastIncludedTerm,proto3" json:"last_included_term,omitempty"`
+	Chunk             uint64                 `protobuf:"varint,5,opt,name=chunk,proto3" json:"chunk,omitempty"`
+	Data              []byte                 `protobuf:"bytes,6,opt,name=data,proto3" json:"data,omitempty"`
+	Done              bool                   `protobuf:"varint,7,opt,name=done,proto3" json:"done,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *InstallSnapshotRequest) Reset() {
+	*x = InstallSnapshotRequest{}
+	mi := &file_proto_atlas_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InstallSnapshotRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InstallSnapshotRequest) ProtoMessage() {}
+
+func (x *InstallSnapshotRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_atlas_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InstallSnapshotRequest.ProtoReflect.Descriptor instead.
+func (*InstallSnapshotRequest) Descriptor() ([]byte, []int) {
+	return file_proto_atlas_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *InstallSnapshotRequest) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetLeaderId() int32 {
+	if x != nil {
+		return x.LeaderId
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetLastIncludedIndex() uint64 {
+	if x != nil {
+		return x.LastIncludedIndex
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetLastIncludedTerm() uint64 {
+	if x != nil {
+		return x.LastIncludedTerm
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetChunk() uint64 {
+	if x != nil {
+		return x.Chunk
+	}
+	return 0
+}
+
+func (x *InstallSnapshotRequest) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *InstallSnapshotRequest) GetDone() bool {
+	if x != nil {
+		return x.Done
+	}
+	return false
+}
+
+type InstallSnapshotResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	Success       bool                   `protobuf:"varint,2,opt,name=success,proto3" json:"success,omitempty"`
+	CaughtUp      bool                   `protobuf:"varint,3,opt,name=caught_up,json=caughtUp,proto3" json:"caught_up,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InstallSnapshotResponse) Reset() {
+	*x = InstallSnapshotResponse{}
+	mi := &file_proto_atlas_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InstallSnapshotResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InstallSnapshotResponse) ProtoMessage() {}
+
+func (x *InstallSnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_atlas_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InstallSnapshotResponse.ProtoReflect.Descriptor instead.
+func (*InstallSnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_proto_atlas_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *InstallSnapshotResponse) GetTerm() uint64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *InstallSnapshotResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *InstallSnapshotResponse) GetCaughtUp() bool {
+	if x != nil {
+		return x.CaughtUp
+	}
+	return false
+}
+
 var File_proto_atlas_proto protoreflect.FileDescriptor
 
 const file_proto_atlas_proto_rawDesc = "" +
@@ -1029,7 +1181,19 @@ const file_proto_atlas_proto_rawDesc = "" +
 	"\asuccess\x18\x02 \x01(\bR\asuccess\x12\x15\n" +
 	"\x06x_term\x18\x03 \x01(\x04R\x05xTerm\x12\x17\n" +
 	"\ax_index\x18\x04 \x01(\x04R\x06xIndex\x12\x13\n" +
-	"\x05x_len\x18\x05 \x01(\x04R\x04xLen*M\n" +
+	"\x05x_len\x18\x05 \x01(\x04R\x04xLen\"\xe5\x01\n" +
+	"\x16InstallSnapshotRequest\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
+	"\tleader_id\x18\x02 \x01(\x05R\bleaderId\x12.\n" +
+	"\x13last_included_index\x18\x03 \x01(\x04R\x11lastIncludedIndex\x12,\n" +
+	"\x12last_included_term\x18\x04 \x01(\x04R\x10lastIncludedTerm\x12\x14\n" +
+	"\x05chunk\x18\x05 \x01(\x04R\x05chunk\x12\x12\n" +
+	"\x04data\x18\x06 \x01(\fR\x04data\x12\x12\n" +
+	"\x04done\x18\a \x01(\bR\x04done\"d\n" +
+	"\x17InstallSnapshotResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x18\n" +
+	"\asuccess\x18\x02 \x01(\bR\asuccess\x12\x1b\n" +
+	"\tcaught_up\x18\x03 \x01(\bR\bcaughtUp*M\n" +
 	"\x03Err\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x10\n" +
 	"\fWRONG_LEADER\x10\x01\x12\v\n" +
@@ -1041,10 +1205,11 @@ const file_proto_atlas_proto_rawDesc = "" +
 	"\x03Put\x12\x11.atlas.PutRequest\x1a\x12.atlas.PutResponse\x125\n" +
 	"\x06Append\x12\x14.atlas.AppendRequest\x1a\x15.atlas.AppendResponse\x125\n" +
 	"\x06Delete\x12\x14.atlas.DeleteRequest\x1a\x15.atlas.DeleteResponse\x125\n" +
-	"\x06Status\x12\x14.atlas.StatusRequest\x1a\x15.atlas.StatusResponse2\x98\x01\n" +
+	"\x06Status\x12\x14.atlas.StatusRequest\x1a\x15.atlas.StatusResponse2\xea\x01\n" +
 	"\x04Raft\x12D\n" +
 	"\vRequestVote\x12\x19.atlas.RequestVoteRequest\x1a\x1a.atlas.RequestVoteResponse\x12J\n" +
-	"\rAppendEntries\x12\x1b.atlas.AppendEntriesRequest\x1a\x1c.atlas.AppendEntriesResponseB\"Z github.com/Vishwa173/Atlas/protob\x06proto3"
+	"\rAppendEntries\x12\x1b.atlas.AppendEntriesRequest\x1a\x1c.atlas.AppendEntriesResponse\x12P\n" +
+	"\x0fInstallSnapshot\x12\x1d.atlas.InstallSnapshotRequest\x1a\x1e.atlas.InstallSnapshotResponseB\"Z github.com/Vishwa173/Atlas/protob\x06proto3"
 
 var (
 	file_proto_atlas_proto_rawDescOnce sync.Once
@@ -1059,24 +1224,26 @@ func file_proto_atlas_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_atlas_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_atlas_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_proto_atlas_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_proto_atlas_proto_goTypes = []any{
-	(Err)(0),                      // 0: atlas.Err
-	(*GetRequest)(nil),            // 1: atlas.GetRequest
-	(*GetResponse)(nil),           // 2: atlas.GetResponse
-	(*PutRequest)(nil),            // 3: atlas.PutRequest
-	(*PutResponse)(nil),           // 4: atlas.PutResponse
-	(*AppendRequest)(nil),         // 5: atlas.AppendRequest
-	(*AppendResponse)(nil),        // 6: atlas.AppendResponse
-	(*DeleteRequest)(nil),         // 7: atlas.DeleteRequest
-	(*DeleteResponse)(nil),        // 8: atlas.DeleteResponse
-	(*StatusRequest)(nil),         // 9: atlas.StatusRequest
-	(*StatusResponse)(nil),        // 10: atlas.StatusResponse
-	(*Entry)(nil),                 // 11: atlas.Entry
-	(*RequestVoteRequest)(nil),    // 12: atlas.RequestVoteRequest
-	(*RequestVoteResponse)(nil),   // 13: atlas.RequestVoteResponse
-	(*AppendEntriesRequest)(nil),  // 14: atlas.AppendEntriesRequest
-	(*AppendEntriesResponse)(nil), // 15: atlas.AppendEntriesResponse
+	(Err)(0),                        // 0: atlas.Err
+	(*GetRequest)(nil),              // 1: atlas.GetRequest
+	(*GetResponse)(nil),             // 2: atlas.GetResponse
+	(*PutRequest)(nil),              // 3: atlas.PutRequest
+	(*PutResponse)(nil),             // 4: atlas.PutResponse
+	(*AppendRequest)(nil),           // 5: atlas.AppendRequest
+	(*AppendResponse)(nil),          // 6: atlas.AppendResponse
+	(*DeleteRequest)(nil),           // 7: atlas.DeleteRequest
+	(*DeleteResponse)(nil),          // 8: atlas.DeleteResponse
+	(*StatusRequest)(nil),           // 9: atlas.StatusRequest
+	(*StatusResponse)(nil),          // 10: atlas.StatusResponse
+	(*Entry)(nil),                   // 11: atlas.Entry
+	(*RequestVoteRequest)(nil),      // 12: atlas.RequestVoteRequest
+	(*RequestVoteResponse)(nil),     // 13: atlas.RequestVoteResponse
+	(*AppendEntriesRequest)(nil),    // 14: atlas.AppendEntriesRequest
+	(*AppendEntriesResponse)(nil),   // 15: atlas.AppendEntriesResponse
+	(*InstallSnapshotRequest)(nil),  // 16: atlas.InstallSnapshotRequest
+	(*InstallSnapshotResponse)(nil), // 17: atlas.InstallSnapshotResponse
 }
 var file_proto_atlas_proto_depIdxs = []int32{
 	0,  // 0: atlas.GetResponse.err:type_name -> atlas.Err
@@ -1091,15 +1258,17 @@ var file_proto_atlas_proto_depIdxs = []int32{
 	9,  // 9: atlas.KV.Status:input_type -> atlas.StatusRequest
 	12, // 10: atlas.Raft.RequestVote:input_type -> atlas.RequestVoteRequest
 	14, // 11: atlas.Raft.AppendEntries:input_type -> atlas.AppendEntriesRequest
-	2,  // 12: atlas.KV.Get:output_type -> atlas.GetResponse
-	4,  // 13: atlas.KV.Put:output_type -> atlas.PutResponse
-	6,  // 14: atlas.KV.Append:output_type -> atlas.AppendResponse
-	8,  // 15: atlas.KV.Delete:output_type -> atlas.DeleteResponse
-	10, // 16: atlas.KV.Status:output_type -> atlas.StatusResponse
-	13, // 17: atlas.Raft.RequestVote:output_type -> atlas.RequestVoteResponse
-	15, // 18: atlas.Raft.AppendEntries:output_type -> atlas.AppendEntriesResponse
-	12, // [12:19] is the sub-list for method output_type
-	5,  // [5:12] is the sub-list for method input_type
+	16, // 12: atlas.Raft.InstallSnapshot:input_type -> atlas.InstallSnapshotRequest
+	2,  // 13: atlas.KV.Get:output_type -> atlas.GetResponse
+	4,  // 14: atlas.KV.Put:output_type -> atlas.PutResponse
+	6,  // 15: atlas.KV.Append:output_type -> atlas.AppendResponse
+	8,  // 16: atlas.KV.Delete:output_type -> atlas.DeleteResponse
+	10, // 17: atlas.KV.Status:output_type -> atlas.StatusResponse
+	13, // 18: atlas.Raft.RequestVote:output_type -> atlas.RequestVoteResponse
+	15, // 19: atlas.Raft.AppendEntries:output_type -> atlas.AppendEntriesResponse
+	17, // 20: atlas.Raft.InstallSnapshot:output_type -> atlas.InstallSnapshotResponse
+	13, // [13:21] is the sub-list for method output_type
+	5,  // [5:13] is the sub-list for method input_type
 	5,  // [5:5] is the sub-list for extension type_name
 	5,  // [5:5] is the sub-list for extension extendee
 	0,  // [0:5] is the sub-list for field type_name
@@ -1116,7 +1285,7 @@ func file_proto_atlas_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_atlas_proto_rawDesc), len(file_proto_atlas_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   15,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

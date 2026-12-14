@@ -56,6 +56,11 @@ type Config struct {
 	// messages rather than one too large for the transport. A message
 	// always carries at least one entry it needs. Default: 1 MiB.
 	MaxBatchBytes int
+
+	// Snapshotter, if set, lets a leader send its service's state to a
+	// follower that needs compacted entries, and lets a follower install
+	// one. Default: none.
+	Snapshotter Snapshotter
 }
 
 func (c Config) withDefaults() Config {
@@ -156,6 +161,13 @@ type Raft struct {
 	// once rather than at the next heartbeat. It holds at most one wake-up,
 	// so entries appended in quick succession go out in one round.
 	replicate chan struct{}
+
+	// snapshotting marks the peers a snapshot is being sent to, one at a
+	// time per peer.
+	snapshotting []bool
+	// pendingSnapshot is a snapshot this node received in full and the
+	// applier has yet to install, or nil.
+	pendingSnapshot *pendingSnapshot
 }
 
 // New starts node me of an n-node cluster, sending RPCs through t, keeping
@@ -192,6 +204,8 @@ func New(me, n int, t Transport, p Persister, cfg Config, applyCh chan<- ApplyMs
 		matchIndex: make([]uint64, n),
 		inflight:   make([]int, n),
 		replicate:  make(chan struct{}, 1),
+
+		snapshotting: make([]bool, n),
 	}
 	rf.durableIndex = rf.lastEntry().Index
 	// Entries through the base were committed and their effects are in the
@@ -308,21 +322,28 @@ func (rf *Raft) Stop() {
 }
 
 // applier sends each newly committed entry to applyCh, in order, until the
-// node stops. It sends without holding mu, so the receiver may call back
+// node stops, and has the service install snapshots received from a leader
+// between them. It sends without holding mu, so the receiver may call back
 // into the node (Start, State) without deadlocking.
 func (rf *Raft) applier() {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	for {
-		for rf.lastApplied >= rf.commitIndex && rf.ctx.Err() == nil {
+		for rf.lastApplied >= rf.commitIndex && rf.pendingSnapshot == nil && rf.ctx.Err() == nil {
 			rf.applyCond.Wait()
 		}
 		if rf.ctx.Err() != nil {
 			return
 		}
+		if p := rf.pendingSnapshot; p != nil {
+			if !rf.applySnapshot(p) {
+				return
+			}
+			continue
+		}
 		msgs := make([]ApplyMsg, 0, rf.commitIndex-rf.lastApplied)
 		for _, e := range rf.slice(rf.lastApplied+1, rf.commitIndex+1) {
-			msgs = append(msgs, ApplyMsg(e))
+			msgs = append(msgs, ApplyMsg{Index: e.Index, Term: e.Term, Command: e.Command})
 		}
 		rf.mu.Unlock()
 		for _, m := range msgs {
@@ -337,6 +358,65 @@ func (rf *Raft) applier() {
 		// Only the applier moves lastApplied, so nothing raced with it.
 		rf.lastApplied = msgs[len(msgs)-1].Index
 	}
+}
+
+// applySnapshot has the service install p and, once it has, makes the
+// snapshot this node's base. It reports false if the node stopped meanwhile.
+// Caller is the applier and holds mu, which is released while the service
+// installs.
+func (rf *Raft) applySnapshot(p *pendingSnapshot) bool {
+	p.started = true
+	if p.index > rf.lastApplied {
+		installed := make(chan error, 1)
+		rf.mu.Unlock()
+		msg := ApplyMsg{Index: p.index, Term: p.term, Snapshot: true, Installed: installed}
+		var err error
+		select {
+		case rf.applyCh <- msg:
+			select {
+			case err = <-installed:
+			case <-rf.ctx.Done():
+			}
+		case <-rf.ctx.Done():
+		}
+		rf.mu.Lock()
+		if rf.ctx.Err() != nil {
+			return false
+		}
+		if err == nil {
+			rf.installSnapshot(p.index, p.term)
+		}
+		p.err = err
+	}
+	if rf.pendingSnapshot == p {
+		rf.pendingSnapshot = nil
+	}
+	close(p.done)
+	return true
+}
+
+// installSnapshot makes the entry at index, of term, the base once the
+// service's state reflects every entry through it. Entries after it stay if
+// the log holds that entry itself: by Log Matching they follow it. Otherwise
+// the log holds nothing beyond the snapshot. Only then is the new base
+// saved, so a crash in between leaves the service ahead of the log, whose
+// entries it skips, never behind it. Caller holds mu.
+func (rf *Raft) installSnapshot(index, term uint64) {
+	var tail []Entry
+	if last := rf.lastEntry().Index; index >= rf.base().Index && index <= last && rf.entry(index).Term == term {
+		tail = rf.slice(index+1, last+1)
+	}
+	rf.log = append([]Entry{{Index: index, Term: term}}, tail...)
+	rf.persistMu.Lock()
+	err := rf.persister.Compact(HardState{Term: rf.currentTerm, VotedFor: rf.votedFor}, rf.log)
+	rf.persistMu.Unlock()
+	if err != nil {
+		log.Panicf("raft: node %d: cannot save snapshot base: %v", rf.me, err)
+	}
+	rf.setDurable(rf.lastEntry().Index)
+	rf.commitIndex = max(rf.commitIndex, index)
+	rf.lastApplied = index
+	rf.logf("installed snapshot through %d", index)
 }
 
 // State returns the node's current term and whether it believes it is the
@@ -716,12 +796,83 @@ func (rf *Raft) replicateLoop(term uint64) {
 	}
 }
 
-// sendTo sends peer an AppendEntries with every entry it is missing.
-// Caller holds mu and is leader.
+// sendTo sends peer an AppendEntries with every entry it is missing. If
+// those are compacted away, it also starts sending peer a snapshot, unless
+// one is already on its way. Caller holds mu and is leader.
 func (rf *Raft) sendTo(peer int) {
+	if rf.nextIndex[peer] <= rf.base().Index && rf.cfg.Snapshotter != nil && !rf.snapshotting[peer] {
+		rf.snapshotting[peer] = true
+		term := rf.currentTerm
+		rf.wg.Go(func() { rf.sendSnapshot(peer, term) })
+	}
 	args := rf.appendEntriesArgs(peer)
 	rf.inflight[peer]++
 	rf.wg.Go(func() { rf.sendAppendEntries(peer, args) })
+}
+
+// sendSnapshot sends peer the service's current state, chunk by chunk,
+// while the node leads term. Any failure ends the attempt; the next
+// heartbeat that finds peer still behind the base starts a new one from
+// chunk 0. On success peer's log matches through the snapshot's index.
+func (rf *Raft) sendSnapshot(peer int, term uint64) {
+	defer func() {
+		rf.mu.Lock()
+		rf.snapshotting[peer] = false
+		rf.mu.Unlock()
+	}()
+	src, err := rf.cfg.Snapshotter.OpenSnapshot()
+	if err != nil {
+		return
+	}
+	defer src.Close()
+
+	rf.mu.Lock()
+	index := src.Index()
+	// The snapshot reflects only applied entries, so index is in the log
+	// unless the log was compacted past it since.
+	if rf.state != Leader || rf.currentTerm != term || index < rf.base().Index || index > rf.lastEntry().Index {
+		rf.mu.Unlock()
+		return
+	}
+	lastTerm := rf.entry(index).Term
+	rf.logf("sends snapshot through %d to %d", index, peer)
+	rf.mu.Unlock()
+
+	for chunk := uint64(0); ; chunk++ {
+		data, done, err := src.Next()
+		if err != nil {
+			return
+		}
+		args := &InstallSnapshotArgs{
+			Term:              term,
+			LeaderID:          rf.me,
+			LastIncludedIndex: index,
+			LastIncludedTerm:  lastTerm,
+			Chunk:             chunk,
+			Data:              data,
+			Done:              done,
+		}
+		reply, err := rf.transport.InstallSnapshot(rf.ctx, peer, args)
+		if err != nil {
+			return
+		}
+		rf.mu.Lock()
+		if reply.Term > rf.currentTerm {
+			rf.stepDown(reply.Term)
+		}
+		if rf.state != Leader || rf.currentTerm != term || !reply.Success {
+			rf.mu.Unlock()
+			return
+		}
+		if done || reply.CaughtUp {
+			rf.matchIndex[peer] = max(rf.matchIndex[peer], index)
+			rf.nextIndex[peer] = max(rf.nextIndex[peer], index+1)
+			rf.advanceCommitIndex()
+			rf.mu.Unlock()
+			return
+		}
+		rf.mu.Unlock()
+	}
 }
 
 // entryOverhead approximates the bytes an entry takes in a message
@@ -924,6 +1075,70 @@ func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 		}
 	}
 	reply.Success = true
+	return reply
+}
+
+// HandleInstallSnapshot implements the receiver side of InstallSnapshot
+// (Raft §7, Figure 13). Each chunk goes to the service; once the last is
+// stored, the applier has the service install the snapshot between two
+// entries, and the reply waits for that, so the leader's next AppendEntries
+// finds the log already starting at the snapshot.
+func (rf *Raft) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply {
+	rf.mu.Lock()
+	if args.Term > rf.currentTerm {
+		rf.stepDown(args.Term)
+	}
+	reply := &InstallSnapshotReply{Term: rf.currentTerm}
+	if args.Term < rf.currentTerm {
+		rf.mu.Unlock()
+		return reply
+	}
+	rf.stepDown(args.Term)
+	rf.leaderID = args.LeaderID
+	rf.resetElectionTimer()
+	snap := rf.cfg.Snapshotter
+	if snap == nil {
+		rf.mu.Unlock()
+		return reply
+	}
+	// Everything the snapshot reflects is committed here already, so this
+	// node holds those entries or their effects.
+	if args.LastIncludedIndex <= rf.commitIndex {
+		rf.mu.Unlock()
+		reply.Success, reply.CaughtUp = true, true
+		return reply
+	}
+	rf.mu.Unlock()
+
+	// The service stores the chunk without mu: it may be large, and the
+	// node keeps answering heartbeats meanwhile.
+	if err := snap.ReceiveChunk(args.LastIncludedIndex, args.Chunk, args.Data, args.Done); err != nil {
+		return reply
+	}
+	if !args.Done {
+		reply.Success = true
+		return reply
+	}
+
+	rf.mu.Lock()
+	p := rf.pendingSnapshot
+	if p == nil || p.index != args.LastIncludedIndex {
+		if p != nil && !p.started {
+			// The service has replaced the snapshot p announced with this
+			// one, so p can no longer be installed.
+			p.err = errSnapshotReplaced
+			close(p.done)
+		}
+		p = &pendingSnapshot{index: args.LastIncludedIndex, term: args.LastIncludedTerm, done: make(chan struct{})}
+		rf.pendingSnapshot = p
+		rf.applyCond.Signal()
+	}
+	rf.mu.Unlock()
+	select {
+	case <-p.done:
+		reply.Success = p.err == nil
+	case <-rf.ctx.Done():
+	}
 	return reply
 }
 

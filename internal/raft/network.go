@@ -235,6 +235,14 @@ func (t *netTransport) AppendEntries(ctx context.Context, peer int, args *Append
 	})
 }
 
+func (t *netTransport) InstallSnapshot(ctx context.Context, peer int, args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	a := *args
+	a.Data = slices.Clone(args.Data)
+	return call(ctx, t.net, t.from, peer, func(h Handler) *InstallSnapshotReply {
+		return h.HandleInstallSnapshot(&a)
+	})
+}
+
 // call delivers one RPC from -> to through net, applying the network's
 // current faults. The handler runs on the caller's goroutine.
 func call[R any](ctx context.Context, net *Network, from, to int, handle func(Handler) *R) (*R, error) {

@@ -27,13 +27,14 @@ type testCluster struct {
 	persisters []*raft.MemPersister
 
 	// mu guards the fields below, which conns read from client goroutines.
-	// Tests that do not restart servers may read servers and dbs directly.
+	// Tests that do not restart servers may read servers directly.
 	mu         sync.Mutex
 	servers    []*Server
-	dbs        []*storage.DB
 	running    []bool
 	connected  []bool
 	unreliable bool
+	// snapshots counts the snapshots installed by servers since crashed.
+	snapshots int
 }
 
 func newTestCluster(t *testing.T, n int, cfg Config) *testCluster {
@@ -46,7 +47,6 @@ func newTestCluster(t *testing.T, n int, cfg Config) *testCluster {
 		dirs:       make([]string, n),
 		persisters: make([]*raft.MemPersister, n),
 		servers:    make([]*Server, n),
-		dbs:        make([]*storage.DB, n),
 		running:    make([]bool, n),
 		connected:  make([]bool, n),
 	}
@@ -67,13 +67,12 @@ func newTestCluster(t *testing.T, n int, cfg Config) *testCluster {
 // start runs server i from its saved Raft state and DB directory.
 func (c *testCluster) start(i int) {
 	c.t.Helper()
-	db := openDB(c.t, c.dirs[i])
-	s, err := NewServer(i, c.n, c.net.Transport(i), c.persisters[i], db, c.cfg)
+	s, err := NewServer(i, c.n, c.net.Transport(i), c.persisters[i], c.dirs[i], storage.Options{}, c.cfg)
 	if err != nil {
 		c.t.Fatalf("server %d: %v", i, err)
 	}
 	c.mu.Lock()
-	c.servers[i], c.dbs[i], c.running[i] = s, db, true
+	c.servers[i], c.running[i] = s, true
 	c.mu.Unlock()
 	c.net.Register(i, s.Raft())
 }
@@ -88,14 +87,30 @@ func (c *testCluster) crash(i int) {
 		return
 	}
 	c.running[i] = false
-	s, db := c.servers[i], c.dbs[i]
+	s := c.servers[i]
 	c.mu.Unlock()
 
 	c.net.Register(i, nil)
-	s.Close()
-	if err := db.Close(); err != nil {
+	if err := s.Close(); err != nil {
 		c.t.Fatalf("server %d: %v", i, err)
 	}
+	c.mu.Lock()
+	c.snapshots += s.Status().Snapshots
+	c.mu.Unlock()
+}
+
+// snapshotsInstalled returns how many snapshots servers have installed from
+// a leader since the cluster started.
+func (c *testCluster) snapshotsInstalled() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.snapshots
+	for i, s := range c.servers {
+		if c.running[i] {
+			n += s.Status().Snapshots
+		}
+	}
+	return n
 }
 
 // disconnect cuts server i off from its peers and from clients.
@@ -213,11 +228,11 @@ func (c *testCluster) waitReplicas(key, want []byte) {
 		var bad int
 		var got []byte
 		var err error
-		for i, db := range c.dbs {
+		for i, s := range c.servers {
 			if !c.running[i] {
 				continue
 			}
-			if got, err = db.Get(key); err != nil || string(got) != string(want) {
+			if got, err = s.LocalGet(key); err != nil || string(got) != string(want) {
 				bad++
 				break
 			}

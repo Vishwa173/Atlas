@@ -31,6 +31,7 @@ func main() {
 	dir := flag.String("dir", "", "directory for this node's state")
 	timeout := flag.Duration("request-timeout", time.Second, "how long a client request may wait to commit")
 	logReads := flag.Bool("log-reads", false, "serve gets through the Raft log instead of ReadIndex (for comparison)")
+	compact := flag.Uint64("compact-entries", 10000, "compact the Raft log after this many applied entries; 0 never compacts")
 	pprofAddr := flag.String("pprof", "", "serve net/http/pprof on this address, e.g. localhost:6060")
 	flag.Parse()
 
@@ -53,7 +54,7 @@ func main() {
 		ID:    *id,
 		Addrs: addrs,
 		Dir:   *dir,
-		KV:    kv.Config{RequestTimeout: *timeout, LogReads: *logReads},
+		KV:    kv.Config{RequestTimeout: *timeout, LogReads: *logReads, CompactEntries: *compact},
 	})
 	if err != nil {
 		log.Fatal(err)

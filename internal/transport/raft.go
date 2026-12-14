@@ -18,14 +18,20 @@ import (
 // time is treated like a lost message, which Raft already tolerates.
 const DefaultRPCTimeout = time.Second
 
+// snapshotRPCTimeout bounds one InstallSnapshot RPC. The reply to the last
+// chunk waits until the follower has installed the snapshot, which replaces
+// its whole database, so it gets longer than other RPCs.
+const snapshotRPCTimeout = 10 * time.Second
+
 var errNoPeer = errors.New("transport: no connection to peer")
 
 // RaftClient sends Raft RPCs to peers over gRPC. It implements
 // raft.Transport.
 type RaftClient struct {
-	conns   []*grpc.ClientConn // indexed by node id; nil for the node itself
-	clients []pb.RaftClient
-	timeout time.Duration
+	conns           []*grpc.ClientConn // indexed by node id; nil for the node itself
+	clients         []pb.RaftClient
+	timeout         time.Duration
+	snapshotTimeout time.Duration
 }
 
 // NewRaftClient prepares connections from node me to every other node in
@@ -36,9 +42,10 @@ func NewRaftClient(me int, addrs []string, timeout time.Duration) (*RaftClient, 
 		timeout = DefaultRPCTimeout
 	}
 	c := &RaftClient{
-		conns:   make([]*grpc.ClientConn, len(addrs)),
-		clients: make([]pb.RaftClient, len(addrs)),
-		timeout: timeout,
+		conns:           make([]*grpc.ClientConn, len(addrs)),
+		clients:         make([]pb.RaftClient, len(addrs)),
+		timeout:         timeout,
+		snapshotTimeout: max(timeout, snapshotRPCTimeout),
 	}
 	for i, addr := range addrs {
 		if i == me {
@@ -125,6 +132,29 @@ func (c *RaftClient) AppendEntries(ctx context.Context, peer int, args *raft.App
 	}, nil
 }
 
+// InstallSnapshot implements raft.Transport.
+func (c *RaftClient) InstallSnapshot(ctx context.Context, peer int, args *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error) {
+	cl, err := c.client(peer)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.snapshotTimeout)
+	defer cancel()
+	resp, err := cl.InstallSnapshot(ctx, &pb.InstallSnapshotRequest{
+		Term:              args.Term,
+		LeaderId:          int32(args.LeaderID),
+		LastIncludedIndex: args.LastIncludedIndex,
+		LastIncludedTerm:  args.LastIncludedTerm,
+		Chunk:             args.Chunk,
+		Data:              args.Data,
+		Done:              args.Done,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &raft.InstallSnapshotReply{Term: resp.Term, Success: resp.Success, CaughtUp: resp.CaughtUp}, nil
+}
+
 // RaftService receives Raft RPCs over gRPC and passes them to a node. It
 // implements pb.RaftServer.
 type RaftService struct {
@@ -173,4 +203,18 @@ func (s *RaftService) AppendEntries(_ context.Context, req *pb.AppendEntriesRequ
 		XIndex:  reply.XIndex,
 		XLen:    reply.XLen,
 	}, nil
+}
+
+// InstallSnapshot implements pb.RaftServer.
+func (s *RaftService) InstallSnapshot(_ context.Context, req *pb.InstallSnapshotRequest) (*pb.InstallSnapshotResponse, error) {
+	reply := s.h.HandleInstallSnapshot(&raft.InstallSnapshotArgs{
+		Term:              req.Term,
+		LeaderID:          int(req.LeaderId),
+		LastIncludedIndex: req.LastIncludedIndex,
+		LastIncludedTerm:  req.LastIncludedTerm,
+		Chunk:             req.Chunk,
+		Data:              req.Data,
+		Done:              req.Done,
+	})
+	return &pb.InstallSnapshotResponse{Term: reply.Term, Success: reply.Success, CaughtUp: reply.CaughtUp}, nil
 }

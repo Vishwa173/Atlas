@@ -38,6 +38,10 @@ func (deadTransport) AppendEntries(context.Context, int, *AppendEntriesArgs) (*A
 	return nil, errors.New("unreachable")
 }
 
+func (deadTransport) InstallSnapshot(context.Context, int, *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	return nil, errors.New("unreachable")
+}
+
 func TestRestartKeepsOwnVote(t *testing.T) {
 	p := NewMemPersister()
 	rf := newIdleNodeFrom(t, p)
