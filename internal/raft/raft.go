@@ -114,11 +114,16 @@ type Raft struct {
 	// acknowledged to a leader.
 	currentTerm uint64
 	votedFor    int
-	log         []Entry // log[0] is a sentinel with Index 0 and Term 0
+	// log[0] is the base: the last entry compacted away, of which only Index
+	// and Term are kept (Index 0 and Term 0 before any compaction). The entry
+	// with index i is log[i-base.Index]; use entry and slice, not log[i].
+	log []Entry
 
-	// durableIndex is the last log index saved by persister. Entries after
-	// it are only in memory and are lost if the node crashes. It is not
-	// itself saved: after a restart every entry loaded is durable.
+	// durableIndex is the last log index that survives a crash: saved by
+	// persister or, through the base, held by the service (see Compact). It
+	// is never below the base. Entries after it are only in memory and are
+	// lost if the node crashes. It is not itself saved: after a restart
+	// every entry loaded is durable.
 	durableIndex uint64
 
 	state            State
@@ -211,7 +216,7 @@ func New(me, n int, t Transport, p Persister, cfg Config, applyCh chan<- ApplyMs
 // releasing mu. Caller holds mu.
 func (rf *Raft) persist(u Update) {
 	if len(u.Entries) == 0 && rf.durableIndex < rf.lastEntry().Index {
-		u.Entries = slices.Clone(rf.log[rf.durableIndex+1:])
+		u.Entries = slices.Clone(rf.slice(rf.durableIndex+1, rf.lastEntry().Index+1))
 	}
 	rf.persistMu.Lock()
 	rf.save(u)
@@ -259,7 +264,7 @@ func (rf *Raft) flusher() {
 			rf.mu.Unlock()
 			continue
 		}
-		entries := slices.Clone(rf.log[rf.durableIndex+1:])
+		entries := slices.Clone(rf.slice(rf.durableIndex+1, rf.lastEntry().Index+1))
 		rf.persistMu.Lock()
 		rf.mu.Unlock()
 
@@ -272,7 +277,7 @@ func (rf *Raft) flusher() {
 		// the same term: by Log Matching it then holds all of them.
 		rf.mu.Lock()
 		last := entries[len(entries)-1]
-		if last.Index > rf.durableIndex && last.Index <= rf.lastEntry().Index && rf.log[last.Index].Term == last.Term {
+		if last.Index > rf.durableIndex && last.Index <= rf.lastEntry().Index && rf.entry(last.Index).Term == last.Term {
 			rf.setDurable(last.Index)
 		}
 		rf.mu.Unlock()
@@ -311,7 +316,7 @@ func (rf *Raft) applier() {
 			return
 		}
 		msgs := make([]ApplyMsg, 0, rf.commitIndex-rf.lastApplied)
-		for _, e := range rf.log[rf.lastApplied+1 : rf.commitIndex+1] {
+		for _, e := range rf.slice(rf.lastApplied+1, rf.commitIndex+1) {
 			msgs = append(msgs, ApplyMsg(e))
 		}
 		rf.mu.Unlock()
@@ -358,6 +363,36 @@ func (rf *Raft) Start(command []byte) (index, term uint64, isLeader bool) {
 	return e.Index, e.Term, true
 }
 
+// Compact discards the log through index. The service calls it once its own
+// state reflects every entry through index and is durable, so the log no
+// longer needs them: after a restart the node resumes from that state and
+// delivers entries from index+1 on. The entry at index becomes the base,
+// of which only the index and term are kept, to check the entries after it.
+// index must be committed; an index at or below the current base changes
+// nothing.
+//
+// A peer that still needs a discarded entry cannot get it from this node by
+// AppendEntries; it must be sent the service's state instead.
+func (rf *Raft) Compact(index uint64) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if index <= rf.base().Index {
+		return
+	}
+	if index > rf.commitIndex {
+		log.Panicf("raft: node %d: compact through %d beyond commit index %d", rf.me, index, rf.commitIndex)
+	}
+	base := Entry{Index: index, Term: rf.entry(index).Term}
+	// A new array, so the discarded entries can be garbage collected.
+	rf.log = append([]Entry{base}, rf.slice(index+1, rf.lastEntry().Index+1)...)
+	// The service holds every entry through index durably, so they survive a
+	// crash even if a leader has not saved them itself yet.
+	if index > rf.durableIndex {
+		rf.setDurable(index)
+	}
+	rf.logf("compacts log through %d", index)
+}
+
 // ErrNotLeader is returned by ReadIndex when the node is not the leader,
 // or could not confirm that it still is.
 var ErrNotLeader = errors.New("raft: not the leader")
@@ -382,7 +417,7 @@ const readIndexPoll = 5 * time.Millisecond
 // and ctx's error if ctx ends first.
 func (rf *Raft) ReadIndex(ctx context.Context) (uint64, error) {
 	rf.mu.Lock()
-	for rf.state == Leader && rf.log[rf.commitIndex].Term != rf.currentTerm {
+	for rf.state == Leader && rf.entry(rf.commitIndex).Term != rf.currentTerm {
 		rf.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -476,7 +511,7 @@ func (rf *Raft) advanceCommitIndex() {
 	for n := rf.lastEntry().Index; n > rf.commitIndex; n-- {
 		// Terms never decrease along a log, so every entry below this one
 		// is from an earlier term too.
-		if rf.log[n].Term != rf.currentTerm {
+		if rf.entry(n).Term != rf.currentTerm {
 			return
 		}
 		count := 0
@@ -680,12 +715,27 @@ const entryOverhead = 32
 // appendEntriesArgs builds the AppendEntries for peer: the entries from
 // nextIndex[peer] on, up to MaxBatchBytes, anchored at the entry just
 // before them. Entries is a copy, so the message is unaffected by later
-// changes to the log. Caller holds mu and is leader.
+// changes to the log.
+//
+// If the entries peer needs are compacted away, the message carries none and
+// is anchored at the base. It still asserts leadership, so the peer does not
+// start elections, and if the peer holds the base entry its success moves
+// nextIndex past the base. Otherwise the peer waits for the service's state.
+// Caller holds mu and is leader.
 func (rf *Raft) appendEntriesArgs(peer int) *AppendEntriesArgs {
-	prev := rf.log[rf.nextIndex[peer]-1]
+	if base := rf.base(); rf.nextIndex[peer] <= base.Index {
+		return &AppendEntriesArgs{
+			Term:         rf.currentTerm,
+			LeaderID:     rf.me,
+			PrevLogIndex: base.Index,
+			PrevLogTerm:  base.Term,
+			LeaderCommit: rf.commitIndex,
+		}
+	}
+	prev := rf.entry(rf.nextIndex[peer] - 1)
 	end, size := prev.Index+1, 0
 	for end <= rf.lastEntry().Index {
-		size += len(rf.log[end].Command) + entryOverhead
+		size += len(rf.entry(end).Command) + entryOverhead
 		if size > rf.cfg.MaxBatchBytes && end > prev.Index+1 {
 			break
 		}
@@ -696,15 +746,17 @@ func (rf *Raft) appendEntriesArgs(peer int) *AppendEntriesArgs {
 		LeaderID:     rf.me,
 		PrevLogIndex: prev.Index,
 		PrevLogTerm:  prev.Term,
-		Entries:      slices.Clone(rf.log[prev.Index+1 : end]),
+		Entries:      slices.Clone(rf.slice(prev.Index+1, end)),
 		LeaderCommit: rf.commitIndex,
 	}
 }
 
 // sendAppendEntries sends args to peer and handles the reply. If that
 // leaves the peer idle and still missing entries, because more were
-// appended or the batch was capped, the next batch goes out at once. A failed send waits for the next heartbeat instead, so an
-// unreachable peer is not retried in a tight loop.
+// appended or the batch was capped, the next batch goes out at once. A
+// failed send waits for the next heartbeat instead, so an unreachable peer
+// is not retried in a tight loop; so does a peer that needs compacted
+// entries, which no retry can give it.
 func (rf *Raft) sendAppendEntries(peer int, args *AppendEntriesArgs) {
 	reply, err := rf.transport.AppendEntries(rf.ctx, peer, args)
 	rf.mu.Lock()
@@ -717,7 +769,7 @@ func (rf *Raft) sendAppendEntries(peer int, args *AppendEntriesArgs) {
 	}
 	rf.handleAppendEntriesReply(peer, args, reply)
 	if rf.state == Leader && rf.currentTerm == args.Term && rf.inflight[peer] == 0 &&
-		rf.nextIndex[peer] <= rf.lastEntry().Index {
+		rf.nextIndex[peer] > rf.base().Index && rf.nextIndex[peer] <= rf.lastEntry().Index {
 		rf.sendTo(peer)
 	}
 }
@@ -769,8 +821,8 @@ func (rf *Raft) backupIndex(prevIndex uint64, reply *AppendEntriesReply) uint64 
 		next = reply.XIndex
 		// Terms never decrease along a log: scan back from prevIndex while
 		// entries are at least XTerm.
-		for i := min(prevIndex, rf.lastEntry().Index); i > 0 && rf.log[i].Term >= reply.XTerm; i-- {
-			if rf.log[i].Term == reply.XTerm {
+		for i := min(prevIndex, rf.lastEntry().Index); i > rf.base().Index && rf.entry(i).Term >= reply.XTerm; i-- {
+			if rf.entry(i).Term == reply.XTerm {
 				next = i + 1
 				break
 			}
@@ -834,11 +886,17 @@ func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 	rf.leaderID = args.LeaderID
 	rf.resetElectionTimer()
 
-	if args.PrevLogIndex > rf.lastEntry().Index || rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+	entries := args.Entries
+	if base := rf.base().Index; args.PrevLogIndex < base {
+		// Entries through the base were committed, so they match the
+		// leader's (Leader Completeness, Raft §5.4). Skip them: the rest
+		// follow the base.
+		entries = entries[min(base-args.PrevLogIndex, uint64(len(entries))):]
+	} else if args.PrevLogIndex > rf.lastEntry().Index || rf.entry(args.PrevLogIndex).Term != args.PrevLogTerm {
 		rf.conflictHint(args.PrevLogIndex, reply)
 		return reply
 	}
-	rf.appendFromLeader(args.Entries)
+	rf.appendFromLeader(entries)
 
 	// Only entries up to the last one this message covers are known to match
 	// the leader; anything after them may be left over from an older leader.
@@ -861,9 +919,9 @@ func (rf *Raft) conflictHint(prevIndex uint64, reply *AppendEntriesReply) {
 	if prevIndex >= reply.XLen {
 		return
 	}
-	reply.XTerm = rf.log[prevIndex].Term
+	reply.XTerm = rf.entry(prevIndex).Term
 	reply.XIndex = prevIndex
-	for reply.XIndex > 1 && rf.log[reply.XIndex-1].Term == reply.XTerm {
+	for reply.XIndex > rf.base().Index+1 && rf.entry(reply.XIndex-1).Term == reply.XTerm {
 		reply.XIndex--
 	}
 }
@@ -877,7 +935,7 @@ func (rf *Raft) conflictHint(prevIndex uint64, reply *AppendEntriesReply) {
 func (rf *Raft) appendFromLeader(entries []Entry) {
 	for i, e := range entries {
 		if e.Index <= rf.lastEntry().Index {
-			if rf.log[e.Index].Term == e.Term {
+			if rf.entry(e.Index).Term == e.Term {
 				continue
 			}
 			if e.Index <= rf.commitIndex {
@@ -886,16 +944,36 @@ func (rf *Raft) appendFromLeader(entries []Entry) {
 		}
 		// One record replaces any cut entries and adds the new ones.
 		rf.persist(Update{Entries: entries[i:]})
-		rf.log = append(rf.log[:e.Index], entries[i:]...)
+		rf.log = append(rf.log[:e.Index-rf.base().Index], entries[i:]...)
 		rf.logf("log now ends at %d", rf.lastEntry().Index)
 		return
 	}
 }
 
-// lastEntry returns the last log entry, or the sentinel if the log is
-// empty. Caller holds mu.
+// lastEntry returns the last log entry, or the base if the log holds no
+// entries after it. Caller holds mu.
 func (rf *Raft) lastEntry() Entry {
 	return rf.log[len(rf.log)-1]
+}
+
+// base returns the last entry compacted away, or Index 0 and Term 0 if
+// nothing has been. Its Command is always nil. Caller holds mu.
+func (rf *Raft) base() Entry {
+	return rf.log[0]
+}
+
+// entry returns the entry at index, which must be between base().Index and
+// lastEntry().Index. Caller holds mu.
+func (rf *Raft) entry(index uint64) Entry {
+	return rf.log[index-rf.base().Index]
+}
+
+// slice returns the entries with indexes in [lo, hi), which must lie in
+// (base().Index, lastEntry().Index+1]. The result shares rf.log's array:
+// clone it before keeping it past releasing mu. Caller holds mu.
+func (rf *Raft) slice(lo, hi uint64) []Entry {
+	b := rf.base().Index
+	return rf.log[lo-b : hi-b]
 }
 
 // logf prints a debug line prefixed with the node's id, term and role.
