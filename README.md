@@ -37,7 +37,7 @@ this repository; the only external dependencies are gRPC and protobuf.
 ```text
                  ┌───────────────────────── Node (leader) ──────────────────────────┐
                  │                                                                  │
-  client ──gRPC──▶  KV service      Get / Put / Append / Delete, dedup table        │
+  client ──gRPC──▶  KV service      Get / Put / Append / Delete, dedup table       │
                  │      │                                                           │
                  │      ▼                                                           │
                  │  Raft            election · replication · commit · snapshots ────┼──▶ followers
