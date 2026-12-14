@@ -33,6 +33,13 @@ type Config struct {
 	// of serving it locally after a ReadIndex round. Both are linearizable;
 	// it exists to compare the two.
 	LogReads bool
+	// CompactEntries, if positive, discards the Raft log through the
+	// applied index each time that many entries have been applied since the
+	// last time, after making the DB durable through it. Default: 0, never.
+	// A peer that falls behind the leader's compacted log can be brought up
+	// to date only by sending it the leader's state, which is not yet
+	// implemented, so enable it only where every node stays connected.
+	CompactEntries uint64
 }
 
 // Server is one node of the replicated key-value service. It proposes each
@@ -51,8 +58,15 @@ type Server struct {
 	timeout  time.Duration
 	logReads bool
 	wg       sync.WaitGroup
-	quit     chan struct{}
-	close    sync.Once
+
+	// compactEntries is Config.CompactEntries; compacted is the index the
+	// Raft log was last compacted through, or where applying began. Both
+	// are used only by applyLoop.
+	compactEntries uint64
+	compacted      uint64
+
+	quit  chan struct{}
+	close sync.Once
 
 	mu sync.Mutex
 	// waiters holds the requests this node proposed that are not yet
@@ -98,9 +112,13 @@ func NewServer(me, n int, t raft.Transport, p raft.Persister, db *storage.DB, cf
 		applyCh:  make(chan raft.ApplyMsg),
 		timeout:  cfg.RequestTimeout,
 		logReads: cfg.LogReads,
-		quit:     make(chan struct{}),
-		waiters:  make(map[uint64]*waiter),
-		applied:  sm.applied,
+
+		compactEntries: cfg.CompactEntries,
+		compacted:      sm.applied,
+
+		quit:    make(chan struct{}),
+		waiters: make(map[uint64]*waiter),
+		applied: sm.applied,
 	}
 	s.rf, err = raft.New(me, n, t, p, cfg.Raft, s.applyCh)
 	if err != nil {
@@ -193,7 +211,10 @@ func (s *Server) Submit(ctx context.Context, op Op) ([]byte, error) {
 }
 
 // applyLoop applies each committed entry Raft delivers and answers the
-// waiter for its index, if this node proposed it.
+// waiter for its index, if this node proposed it. Every compactEntries
+// entries it makes the DB durable and then lets Raft discard its log
+// through the applied index, in that order: if the log went first, a crash
+// in between could lose entries that were in neither.
 func (s *Server) applyLoop() {
 	for {
 		var msg raft.ApplyMsg
@@ -221,6 +242,18 @@ func (s *Server) applyLoop() {
 			w.done <- res
 		}
 		s.mu.Unlock()
+
+		if s.compactEntries > 0 && s.sm.applied >= s.compacted+s.compactEntries {
+			index, err := s.sm.checkpoint()
+			if err != nil {
+				s.mu.Lock()
+				s.failLocked(fmt.Errorf("kv: checkpoint: %w", err))
+				s.mu.Unlock()
+				return
+			}
+			s.rf.Compact(index)
+			s.compacted = index
+		}
 	}
 }
 

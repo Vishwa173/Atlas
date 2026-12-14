@@ -162,6 +162,23 @@ func (sm *stateMachine) apply(index uint64, cmd []byte) (Result, error) {
 	return Result{}, nil
 }
 
+// checkpoint makes the DB durable through the applied index and returns it,
+// so the Raft log through that index can be discarded. It first stores the
+// index itself: entries that change nothing do not, so the stored value can
+// trail it, and a restart from a log compacted past the stored value would
+// find a gap.
+func (sm *stateMachine) checkpoint() (uint64, error) {
+	b := storage.NewBatch()
+	b.Put([]byte(appliedKey), binary.BigEndian.AppendUint64(nil, sm.applied))
+	if err := sm.db.Write(b); err != nil {
+		return 0, err
+	}
+	if err := sm.db.Sync(); err != nil {
+		return 0, err
+	}
+	return sm.applied, nil
+}
+
 func clientKey(id uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(clientPrefix), id)
 }

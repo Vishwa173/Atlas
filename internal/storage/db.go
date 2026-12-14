@@ -464,6 +464,19 @@ func (db *DB) Write(b *Batch) error {
 	return nil
 }
 
+// Sync makes every write so far durable, as if each had been made with
+// SyncWrites: once it returns, they survive power failure. Only the current
+// log needs syncing, since a log is synced when it is replaced and every
+// table is synced when written.
+func (db *DB) Sync() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.closed {
+		return ErrClosed
+	}
+	return db.wal.Sync()
+}
+
 // makeRoomForWrite ensures the MemTable has room for a write, switching to a
 // new MemTable and log if it is full. If level 0 holds l0StopWritesTrigger
 // tables, it first waits for compaction to reduce them. The caller must hold

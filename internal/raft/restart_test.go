@@ -188,6 +188,8 @@ func (failingPersister) Load() (HardState, []Entry, error) {
 
 func (failingPersister) Save(Update) error { return errors.New("disk full") }
 
+func (failingPersister) Compact(HardState, []Entry) error { return errors.New("disk full") }
+
 func TestPersistFailureStopsNode(t *testing.T) {
 	rf := newIdleNodeFrom(t, failingPersister{})
 	defer func() {

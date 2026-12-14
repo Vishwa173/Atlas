@@ -197,6 +197,39 @@ func TestStateMachineRestart(t *testing.T) {
 	checkGet(t, sm, "a", "3")
 }
 
+// TestStateMachineCheckpoint applies entries that change nothing after the
+// last write, so the stored applied index trails the real one, and checks
+// that checkpoint stores the real one: a restart then resumes after it.
+func TestStateMachineCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	sm := openStateMachine(t, db)
+	mustApply(t, sm, put(1, 1, "a", "1")) // 1
+	mustApply(t, sm, nil)                 // 2: a no-op
+	mustApply(t, sm, get(1, 2, "a"))      // 3
+	mustApply(t, sm, put(1, 1, "a", "x")) // 4: a duplicate
+
+	index, err := sm.checkpoint()
+	if err != nil || index != 4 {
+		t.Fatalf("checkpoint = %d, %v; want 4", index, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db = openDB(t, dir)
+	defer db.Close()
+	sm = openStateMachine(t, db)
+	if sm.applied != 4 {
+		t.Fatalf("applied after restart = %d, want 4", sm.applied)
+	}
+	// A log compacted through 4 delivers 5 next.
+	if _, err := sm.apply(5, put(1, 2, "a", "2")); err != nil {
+		t.Fatal(err)
+	}
+	checkGet(t, sm, "a", "2")
+}
+
 func TestStateMachineRejectsBadStoredState(t *testing.T) {
 	for name, kv := range map[string][2]string{
 		"short applied index": {appliedKey, "1234"},

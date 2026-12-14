@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -30,24 +32,36 @@ type Update struct {
 	Entries []Entry
 }
 
-// Persister keeps a node's HardState and log. Save must not return until the
-// update is on stable storage: Raft acts on it, and replies to peers, as soon
-// as Save returns.
+// Persister keeps a node's HardState and log. Save and Compact must not
+// return until the change is on stable storage: Raft acts on it, and replies
+// to peers, as soon as they return.
 type Persister interface {
-	// Load returns the saved state. A node that never saved anything gets
-	// term 0, no vote and an empty log.
+	// Load returns the saved state. The log's first element is its base, the
+	// last entry compacted away (Index 0 and Term 0 if none was), followed by
+	// the entries after it. A node that never saved anything gets term 0, no
+	// vote and a log holding only that zero base.
 	Load() (HardState, []Entry, error)
 	// Save durably applies u. If a crash interrupts it, recovery returns the
 	// state before u, or that state with u.State applied but not u.Entries;
 	// never the entries without the state, and never part of the entries.
 	Save(u Update) error
+	// Compact durably replaces everything saved with state and log, a log
+	// laid out as Load returns it. If a crash interrupts it, recovery returns
+	// either the state before Compact or the new one, never a mix.
+	Compact(state HardState, log []Entry) error
 }
 
 // Record kinds: the first byte of every persisted payload.
 const (
 	recordState   = 1 // uvarint term | uvarint votedFor+1
 	recordEntries = 2 // uvarint count | count × (uvarint index | uvarint term | uvarint len | command)
+	recordBase    = 3 // uvarint index | uvarint term
 )
+
+// maxEntriesRecordBytes bounds the approximate size of one entries record
+// written by Compact, which may hold a long log, so no record nears
+// wal.MaxRecordSize. A record always holds at least one entry.
+const maxEntriesRecordBytes = 1 << 20
 
 var errBadRecord = errors.New("raft: corrupt persisted record")
 
@@ -75,10 +89,31 @@ func encodeUpdate(u Update) [][]byte {
 	return payloads
 }
 
+// encodeCompacted returns the payloads that rebuild state and log from
+// nothing: the state, the base, then the entries after it in records of
+// about maxEntriesRecordBytes at most.
+func encodeCompacted(state HardState, log []Entry) [][]byte {
+	payloads := encodeUpdate(Update{State: &state})
+	base := []byte{recordBase}
+	base = binary.AppendUvarint(base, log[0].Index)
+	base = binary.AppendUvarint(base, log[0].Term)
+	payloads = append(payloads, base)
+	for rest := log[1:]; len(rest) > 0; {
+		n, size := 0, 0
+		for n < len(rest) && (n == 0 || size+len(rest[n].Command)+entryOverhead <= maxEntriesRecordBytes) {
+			size += len(rest[n].Command) + entryOverhead
+			n++
+		}
+		payloads = append(payloads, encodeUpdate(Update{Entries: rest[:n]})...)
+		rest = rest[n:]
+	}
+	return payloads
+}
+
 // restored accumulates persisted state while records are replayed in order.
 type restored struct {
 	state HardState
-	log   []Entry // log[0] is the sentinel, as in Raft.log
+	log   []Entry // log[0] is the base, as in Raft.log
 }
 
 func newRestored() *restored {
@@ -86,8 +121,8 @@ func newRestored() *restored {
 }
 
 // apply decodes one payload and applies it. It rejects anything malformed,
-// including entries that would leave a gap in the log, without changing the
-// state.
+// including entries that would leave a gap in the log or reach back to the
+// base, without changing the state.
 func (r *restored) apply(p []byte) error {
 	if len(p) == 0 {
 		return errBadRecord
@@ -120,14 +155,33 @@ func (r *restored) apply(p []byte) error {
 			}
 			entries = append(entries, e)
 		}
-		first := entries[0].Index
-		if len(d.buf) != 0 || first == 0 || first > uint64(len(r.log)) || entries[0].Term < r.log[first-1].Term {
+		base, first := r.log[0].Index, entries[0].Index
+		if len(d.buf) != 0 || first <= base || first > r.last().Index+1 || entries[0].Term < r.log[first-1-base].Term {
 			return errBadRecord
 		}
-		r.log = append(r.log[:first], entries...)
+		r.log = append(r.log[:first-base], entries...)
+		return nil
+	case recordBase:
+		b := Entry{Index: d.uvarint(), Term: d.uvarint()}
+		old := r.log[0]
+		if d.err != nil || len(d.buf) != 0 || b.Index < old.Index || b.Term < old.Term ||
+			b.Index == old.Index && b.Term != old.Term {
+			return errBadRecord
+		}
+		// Keep the entries after the base only if the log holds the base
+		// entry itself; by Log Matching they then follow it.
+		var tail []Entry
+		if b.Index <= r.last().Index && r.log[b.Index-old.Index].Term == b.Term {
+			tail = r.log[b.Index-old.Index+1:]
+		}
+		r.log = append([]Entry{b}, tail...)
 		return nil
 	}
 	return fmt.Errorf("%w: unknown kind %d", errBadRecord, p[0])
+}
+
+func (r *restored) last() Entry {
+	return r.log[len(r.log)-1]
 }
 
 // maxNodes bounds the node ids a state record may name.
@@ -202,9 +256,18 @@ func (m *MemPersister) Save(u Update) error {
 	return nil
 }
 
+// Compact replaces every record with those that rebuild state and log.
+func (m *MemPersister) Compact(state HardState, log []Entry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.records = encodeCompacted(state, log)
+	return nil
+}
+
 // FilePersister keeps a node's state in a single write-ahead log file,
-// raft.log, in its directory.
+// raft.log, in its directory. Compact rewrites the file through raft.log.tmp.
 type FilePersister struct {
+	path        string
 	log         *wal.Log
 	state       HardState
 	initialLog  []Entry
@@ -212,9 +275,13 @@ type FilePersister struct {
 }
 
 // OpenFilePersister recovers the state saved in dir, discarding a record
-// torn by a crash, and opens the log for further updates.
+// torn by a crash, and opens the log for further updates. A raft.log.tmp
+// left by a Compact that crashed before replacing raft.log is removed.
 func OpenFilePersister(dir string) (*FilePersister, error) {
 	path := filepath.Join(dir, "raft.log")
+	if err := removeIfExists(path + ".tmp"); err != nil {
+		return nil, err
+	}
 	r := newRestored()
 	if err := wal.Replay(path, r.apply); err != nil {
 		return nil, err
@@ -223,7 +290,7 @@ func OpenFilePersister(dir string) (*FilePersister, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &FilePersister{log: l, state: r.state, initialLog: r.log}, nil
+	return &FilePersister{path: path, log: l, state: r.state, initialLog: r.log}, nil
 }
 
 // Load returns the state recovered by OpenFilePersister. It may be called
@@ -246,6 +313,51 @@ func (p *FilePersister) Save(u Update) error {
 		if err := p.log.Append(rec, i == len(payloads)-1); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// Compact writes state and log to raft.log.tmp, syncs it, and renames it
+// over raft.log, syncing the directory so the rename is durable. A crash
+// before the rename leaves raft.log as it was; the rename itself is atomic.
+// Later updates are appended to the new file.
+func (p *FilePersister) Compact(state HardState, log []Entry) error {
+	tmp := p.path + ".tmp"
+	if err := removeIfExists(tmp); err != nil {
+		return err
+	}
+	w, err := wal.Open(tmp)
+	if err != nil {
+		return err
+	}
+	for _, rec := range encodeCompacted(state, log) {
+		if err := w.Append(rec, false); err != nil {
+			w.Close()
+			return err
+		}
+	}
+	if err := w.Close(); err != nil { // Close syncs
+		return err
+	}
+	if err := os.Rename(tmp, p.path); err != nil {
+		return err
+	}
+	if err := wal.SyncDir(filepath.Dir(p.path)); err != nil {
+		return err
+	}
+	l, err := wal.Open(p.path)
+	if err != nil {
+		return err
+	}
+	// The old file is unlinked and everything it held is in the new one.
+	p.log.Close()
+	p.log = l
+	return nil
+}
+
+func removeIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	return nil
 }

@@ -73,6 +73,7 @@ A write flows through the system like this:
 | Commitment | Current-term rule (Raft Figure 8) with a no-op entry on election |
 | Persistence | Term, vote and entries in one checksummed append-only log, fsynced before replying |
 | Reads | Through the log, and via ReadIndex |
+| Log compaction | The LSM itself is the snapshot: it stores the applied index with each write, so after a sync the Raft log is cut and `raft.log` rewritten (temp file, fsync, rename) |
 
 ## Project layout
 
@@ -210,7 +211,8 @@ go test -run '^$' -bench DBGetAbsent ./internal/storage
 - [x] Linearizability checking under faults
 - [x] ReadIndex reads
 - [x] Benchmarks
-- [ ] Raft snapshots and `InstallSnapshot`
+- [x] Raft log compaction
+- [ ] `InstallSnapshot` for followers behind the compacted log
 
 ## References
 

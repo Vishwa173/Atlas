@@ -252,6 +252,31 @@ func writeRecords(t *testing.T, path string, payloads ...string) {
 }
 
 // replay returns the payloads that Replay passes to apply.
+func TestSync(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"a", "b"} {
+		if err := l.Append([]byte(p), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if got := replay(t, path); len(got) != 2 || got[1] != "b" {
+		t.Fatalf("replay after Sync = %q, want [a b]", got)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Sync(); err == nil {
+		t.Fatal("Sync after Close succeeded")
+	}
+}
+
 func replay(t *testing.T, path string) []string {
 	t.Helper()
 	var got []string

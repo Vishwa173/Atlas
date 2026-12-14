@@ -103,6 +103,24 @@ func (l *Log) append(payload []byte, sync bool) error {
 	return nil
 }
 
+// Sync makes every record appended so far durable, including those appended
+// without sync. Like Append's, its errors are permanent.
+func (l *Log) Sync() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return l.err
+	}
+	err := l.w.Flush()
+	if err == nil {
+		err = l.f.Sync()
+	}
+	if err != nil {
+		l.err = err
+	}
+	return err
+}
+
 // Close flushes and syncs buffered records, then closes the file.
 func (l *Log) Close() error {
 	l.mu.Lock()

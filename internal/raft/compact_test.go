@@ -57,18 +57,60 @@ func TestCompact(t *testing.T) {
 	rf.Compact(5)
 }
 
-// TestCompactUnsavedEntries compacts a leader through entries the flusher has
-// not saved yet: the service now holds them, so they count as durable.
+// TestCompactUnsavedEntries compacts a leader whose flusher has saved none
+// of its entries: the rewrite saves the ones after the base, so all of them
+// are durable afterwards and the leader counts itself as holding them.
 func TestCompactUnsavedEntries(t *testing.T) {
-	rf := newIdleLeader(t)
-	rf.commitIndex, rf.durableIndex, rf.matchIndex[0] = 4, 2, 2
+	p := NewMemPersister()
+	rf := newIdleNodeFrom(t, p)
+	rf.state, rf.currentTerm = Leader, 2
+	rf.log = entriesFrom(1, 1, 2, 2, 2, 2)
+	rf.log = append([]Entry{{}}, rf.log...)
+	rf.commitIndex = 4
 
 	rf.Compact(4)
-	if rf.durableIndex != 4 || rf.matchIndex[0] != 4 {
-		t.Fatalf("durableIndex %d, own matchIndex %d, want 4 and 4", rf.durableIndex, rf.matchIndex[0])
+	if rf.durableIndex != 5 || rf.matchIndex[0] != 5 {
+		t.Fatalf("durableIndex %d, own matchIndex %d, want 5 and 5", rf.durableIndex, rf.matchIndex[0])
 	}
-	if got := rf.slice(rf.durableIndex+1, rf.lastEntry().Index+1); len(got) != 1 || got[0].Index != 5 {
-		t.Fatalf("unsaved entries = %+v, want only 5", got)
+	checkLoad(t, p, HardState{Term: 2, VotedFor: none}, append([]Entry{{Index: 4, Term: 2}}, entriesFrom(5, 2)...))
+}
+
+// TestCompactRestart compacts a running node, restarts it on the same
+// persister, and checks that it resumes from the base: the log starts there
+// and applying starts just after it.
+func TestCompactRestart(t *testing.T) {
+	p := NewMemPersister()
+	rf, applyCh := startSingle(t, p)
+	var last uint64
+	for i := range 10 {
+		last, _, _ = rf.Start([]byte{byte(i)})
+	}
+	waitApplied(t, applyCh, last)
+	rf.Compact(6)
+	rf.Stop()
+
+	_, log, err := p.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log[0].Index != 6 || log[len(log)-1].Index != last {
+		t.Fatalf("saved log runs from base %d to %d, want 6 to %d", log[0].Index, log[len(log)-1].Index, last)
+	}
+
+	rf, applyCh = startSingle(t, p)
+	rf.mu.Lock()
+	base, commit, applied := rf.base(), rf.commitIndex, rf.lastApplied
+	rf.mu.Unlock()
+	if base.Index != 6 || base.Term != 1 || commit < 6 || applied < 6 {
+		t.Fatalf("restarted with base %+v, commitIndex %d, lastApplied %d", base, commit, applied)
+	}
+	select {
+	case m := <-applyCh:
+		if m.Index != 7 {
+			t.Fatalf("first entry applied after restart = %d, want 7", m.Index)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("nothing applied after restart")
 	}
 }
 
@@ -207,4 +249,37 @@ func TestNoResendBehindBase(t *testing.T) {
 	if rf.nextIndex[1] > rf.base().Index {
 		t.Fatalf("nextIndex = %d, want at or below the base", rf.nextIndex[1])
 	}
+}
+
+// TestCompactDuringFlush compacts while the flusher is saving an entry to
+// the file Compact is about to replace. The entry is not yet marked
+// durable, so a rewrite of only the saved entries would lose it; the rewrite
+// must carry every entry in the log.
+func TestCompactDuringFlush(t *testing.T) {
+	p := &gatePersister{MemPersister: NewMemPersister(), entered: make(chan Update), release: make(chan struct{})}
+	rf, applyCh := startSingle(t, p)
+	waitApplied(t, applyCh, 1) // the no-op
+
+	p.armed.Store(true)
+	index, _, _ := rf.Start([]byte("x"))
+	<-p.entered // the flusher is inside Save, holding persistMu
+	p.armed.Store(false)
+
+	compacted := make(chan struct{})
+	go func() {
+		rf.Compact(1)
+		close(compacted)
+	}()
+	time.Sleep(50 * time.Millisecond) // let Compact block on persistMu
+	p.release <- struct{}{}
+	<-compacted
+
+	_, log, err := p.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := log[len(log)-1]; log[0].Index != 1 || last.Index != index || string(last.Command) != "x" {
+		t.Fatalf("saved log = %+v, want base 1 and entry %d", log, index)
+	}
+	waitApplied(t, applyCh, index)
 }

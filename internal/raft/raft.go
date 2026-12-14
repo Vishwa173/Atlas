@@ -163,8 +163,9 @@ type Raft struct {
 // The node resumes from whatever p holds; a node that never saved anything
 // starts as a follower in term 0. It runs until Stop. The caller must keep
 // receiving from applyCh: while a send blocks, later entries wait, though
-// the node itself keeps running. Committed entries are delivered again
-// from index 1 after a restart.
+// the node itself keeps running. After a restart, committed entries are
+// delivered again from just after the base, the last index compacted away,
+// or from index 1 if the log was never compacted.
 func New(me, n int, t Transport, p Persister, cfg Config, applyCh chan<- ApplyMsg) (*Raft, error) {
 	saved, entries, err := p.Load()
 	if err != nil {
@@ -193,6 +194,10 @@ func New(me, n int, t Transport, p Persister, cfg Config, applyCh chan<- ApplyMs
 		replicate:  make(chan struct{}, 1),
 	}
 	rf.durableIndex = rf.lastEntry().Index
+	// Entries through the base were committed and their effects are in the
+	// service's state; the rest are delivered once known committed again.
+	rf.commitIndex = rf.base().Index
+	rf.lastApplied = rf.base().Index
 	rf.applyCond = sync.NewCond(&rf.mu)
 	rf.mu.Lock()
 	rf.resetElectionTimer()
@@ -363,13 +368,15 @@ func (rf *Raft) Start(command []byte) (index, term uint64, isLeader bool) {
 	return e.Index, e.Term, true
 }
 
-// Compact discards the log through index. The service calls it once its own
-// state reflects every entry through index and is durable, so the log no
-// longer needs them: after a restart the node resumes from that state and
-// delivers entries from index+1 on. The entry at index becomes the base,
-// of which only the index and term are kept, to check the entries after it.
-// index must be committed; an index at or below the current base changes
-// nothing.
+// Compact discards the log through index, in memory and in the persister.
+// The service calls it once its own state reflects every entry through
+// index and is durable, so the log no longer needs them: after a restart the
+// node resumes from that state and delivers entries from index+1 on. The
+// entry at index becomes the base, of which only the index and term are
+// kept, to check the entries after it. index must be committed; an index at
+// or below the current base changes nothing. The persister rewrites the
+// whole remaining log while the node's lock is held, so the service should
+// compact after many entries, not after each one.
 //
 // A peer that still needs a discarded entry cannot get it from this node by
 // AppendEntries; it must be sent the service's state instead.
@@ -385,10 +392,19 @@ func (rf *Raft) Compact(index uint64) {
 	base := Entry{Index: index, Term: rf.entry(index).Term}
 	// A new array, so the discarded entries can be garbage collected.
 	rf.log = append([]Entry{base}, rf.slice(index+1, rf.lastEntry().Index+1)...)
-	// The service holds every entry through index durably, so they survive a
-	// crash even if a leader has not saved them itself yet.
-	if index > rf.durableIndex {
-		rf.setDurable(index)
+
+	// The rewrite holds every entry in the log, including any a leader has
+	// not saved yet. It must: the flusher may have just saved entries to the
+	// file being replaced, without yet marking them durable. Writing them
+	// all also counts as the flusher's next save.
+	rf.persistMu.Lock()
+	err := rf.persister.Compact(HardState{Term: rf.currentTerm, VotedFor: rf.votedFor}, rf.log)
+	rf.persistMu.Unlock()
+	if err != nil {
+		log.Panicf("raft: node %d: cannot compact log: %v", rf.me, err)
+	}
+	if last := rf.lastEntry().Index; last > rf.durableIndex {
+		rf.setDurable(last)
 	}
 	rf.logf("compacts log through %d", index)
 }

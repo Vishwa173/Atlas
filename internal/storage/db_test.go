@@ -236,9 +236,43 @@ func TestDBClosed(t *testing.T) {
 	if err := db.Delete([]byte("k")); err != ErrClosed {
 		t.Errorf("Delete: err = %v, want ErrClosed", err)
 	}
+	if err := db.Sync(); err != ErrClosed {
+		t.Errorf("Sync: err = %v, want ErrClosed", err)
+	}
 	if err := db.Close(); err != ErrClosed {
 		t.Errorf("second Close: err = %v, want ErrClosed", err)
 	}
+}
+
+// TestDBSync syncs across MemTable switches, which replace the log Sync
+// must reach. Durability itself needs a power cut to observe; this checks
+// that Sync reaches the current log and that the writes are all recovered.
+func TestDBSync(t *testing.T) {
+	dir := t.TempDir()
+	db := openDBWith(t, dir, Options{MemTableSize: 256})
+	want := map[string]string{}
+	for i := range 50 {
+		k, v := fmt.Sprintf("k%02d", i), strings.Repeat("v", 20)
+		if err := db.Put([]byte(k), []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+		want[k] = v
+		if i%10 == 9 {
+			if err := db.Sync(); err != nil {
+				t.Fatalf("Sync after %d writes: %v", i+1, err)
+			}
+		}
+	}
+	db.mu.RLock()
+	flushes := db.stats.flushes
+	db.mu.RUnlock()
+	if flushes == 0 {
+		t.Fatal("no MemTable switch happened")
+	}
+	crash(t, db)
+	db = openDB(t, dir)
+	defer db.Close()
+	checkContents(t, db, want)
 }
 
 func TestDBConcurrent(t *testing.T) {
