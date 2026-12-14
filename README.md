@@ -7,7 +7,22 @@ store. Each node persists data in its own LSM-tree storage engine, and the nodes
 on the order of every write using the Raft consensus algorithm. Clients talk to the
 cluster over gRPC.
 
-> **Status:** under active development. See the [roadmap](#roadmap) for progress.
+Everything is built from scratch on the Go standard library, gRPC and protobuf: the storage
+engine, the consensus layer and the replicated service, about 7,600 lines of code and
+11,000 lines of tests.
+
+## Highlights
+
+- An LSM-tree storage engine with a write-ahead log, SSTables, Bloom filters, leveled
+  compaction, MVCC snapshots and crash recovery, tested with `kill -9` and fuzzing.
+- Raft with fast log backup, persistence, group commit, ReadIndex reads, log compaction
+  and `InstallSnapshot`, tested over a simulated network that drops, delays, reorders
+  and partitions.
+- A KV service with exactly-once writes, checked for linearizability with
+  [Porcupine](https://github.com/anishathalye/porcupine) under partitions, crashes and
+  message loss.
+- 6,250 fsynced writes/s and 36,800 reads/s on a 3-node cluster on one laptop; leader
+  failover in about 0.3 s with no failed requests.
 
 ---
 
@@ -28,20 +43,26 @@ cluster over gRPC.
 ## Architecture
 
 ```text
-                 ┌──────────────────────── Node (leader) ────────────────────────┐
-                 │                                                               │
-  client ──gRPC──▶  KV service      Get / Put / Delete, client dedup table       │
-                 │      │                                                        │
-                 │      ▼                                                        │
-                 │  Raft            election · log replication · commit ─────────┼──▶ followers
-                 │      │                                                        │   (same stack)
-                 │      ▼                                                        │
-                 │  Apply loop      committed entries applied in log order       │
-                 │      │                                                        │
-                 │      ▼                                                        │
-                 │  LSM engine      WAL · MemTable · SSTables · Bloom · compaction
-                 └───────────────────────────────────────────────────────────────┘
+                 ┌───────────────────────── Node (leader) ──────────────────────────┐
+                 │                                                                  │
+  client ──gRPC──▶  KV service      Get / Put / Append / Delete, dedup table        │
+                 │      │                                                           │
+                 │      ▼                                                           │
+                 │  Raft            election · replication · commit · snapshots ────┼──▶ followers
+                 │      │                                                           │   (same stack)
+                 │      ▼                                                           │
+                 │  Apply loop      committed entries applied in log order          │
+                 │      │                                                           │
+                 │      ▼                                                           │
+                 │  LSM engine      WAL · MemTable · SSTables · Bloom · compaction  │
+                 └──────────────────────────────────────────────────────────────────┘
 ```
+
+Each node keeps two logs: Raft's log (`raft.log`), which is fsynced and is the source of
+truth, and the LSM engine's own WAL, which is not synced per write because a crash can
+always be repaired by replaying Raft's log. The LSM stores the index of the last applied
+entry in the same atomic batch as each write, so after a restart a node knows exactly
+where to resume.
 
 A write flows through the system like this:
 
@@ -51,6 +72,14 @@ A write flows through the system like this:
 3. Once a majority has persisted the entry, it is **committed**.
 4. Every node applies committed entries, in log order, to its local LSM engine.
 5. The leader replies to the client after applying the entry.
+
+A read takes a shorter path (ReadIndex): the leader notes its commit index, confirms
+with one round of heartbeats that it is still the leader, waits until it has applied up
+to that index, and reads its local LSM. No log entry and no fsync are needed.
+
+A follower that falls behind is sent the entries it is missing in batches. If the
+leader has already discarded them (log compaction), it streams its whole database
+instead (`InstallSnapshot`) and the follower continues from there.
 
 ### Storage engine
 
@@ -80,8 +109,8 @@ A write flows through the system like this:
 
 ```text
 cmd/
-  atlas-server/     node binary (-id, -peers, -dir)
-  atlas-cli/        command-line client
+  atlas-server/     node binary
+  atlas-cli/        command-line client: get/put/append/delete, status, bench
 internal/
   wal/              checksummed append-only log, shared by storage and raft
   storage/          LSM engine; knows nothing about Raft
@@ -89,9 +118,8 @@ internal/
   kv/               glues Raft and storage into the KV service; Clerk client
   transport/        gRPC adapters for Raft RPCs and the client API
   node/             assembles one process: storage, Raft, KV server, gRPC
-proto/              gRPC service definitions
-bench/              benchmarks
-deploy/             scripts to run a local cluster
+proto/              gRPC service definitions and generated code
+deploy/             script to run a local cluster
 ```
 
 `storage` and `raft` are independent packages (both build on `wal`), so each can be tested on its own.
@@ -134,15 +162,30 @@ deploy/cluster.sh stop               # or `clean` to also delete all state
 `atlas-cli` finds the leader by itself and retries until `-timeout` (default 10 s). It exits
 with status 1 when a key is not found.
 
+Useful `atlas-server` flags (pass them to every node with
+`ATLAS_SERVER_FLAGS='...' deploy/cluster.sh start`):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-compact-entries` | 10000 | discard the Raft log through the applied index every this many entries; 0 never compacts |
+| `-request-timeout` | 1s | how long a client request may wait to commit |
+| `-log-reads` | false | serve reads through the Raft log instead of ReadIndex, for comparison |
+| `-pprof` | off | serve `net/http/pprof` on this address (`ATLAS_PPROF=1` sets it per node) |
+
 ## Testing strategy
 
-- **Model-based tests:** random sequences of operations, flushes, compactions and
-  reopens run against both the engine and a plain Go map; the results must match.
+- **Model-based tests:** random sequences of operations, flushes, compactions, snapshots,
+  range scans and reopens run against both the engine and a plain Go map; the results
+  must match.
 - **Crash tests:** a child process is killed with `SIGKILL` at random points; every
-  synced write must survive and no batch may be half-applied.
-- **Fuzzing:** WAL and SSTable decoders must reject corrupt input without panicking.
+  synced write must survive and no batch may be half-applied. Separate tests inject a
+  failure at every byte offset of a write.
+- **Fuzzing:** every on-disk decoder (WAL records, write batches, MANIFEST edits,
+  SSTables and their blocks, the Raft log) must reject corrupt input without panicking.
+  The fuzzer found one real bug, an unchecked key kind in SSTable blocks.
 - **Simulated network:** Raft runs over an in-memory transport that drops, delays and
-  reorders messages, partitions nodes, and crashes and restarts them.
+  reorders messages, partitions nodes, and crashes and restarts them. This includes
+  the Raft paper's Figure 8 scenario, run for hundreds of rounds of crashes.
 - **Exactly-once:** clients append unique tokens to shared keys through lost
   requests, lost replies, partitions and crashes; every token must appear exactly once.
 - **Linearizability:** concurrent clients' operations on shared keys are recorded
@@ -151,8 +194,15 @@ with status 1 when a key is not found.
   then searches for a single order of operations consistent with every result. The
   checker was validated by planting bugs: serving reads from a deposed leader,
   acknowledging writes before they commit, and disabling deduplication are all caught.
+- **Snapshots:** a follower cut off while the others discard its entries must catch up
+  through a multi-chunk snapshot, in process and over real gRPC, and every write must
+  still apply exactly once with snapshots installed under crashes and message loss.
+  Crashes part-way through swapping in a snapshot are recovered on restart.
+- **Mutation checks:** for each safety rule, the rule was deliberately broken to confirm
+  that some test fails. Rules no test caught got a new test.
 
-Tests live next to the code they test (`go test ./...`).
+Tests live next to the code they test. The full suite passed 100 consecutive runs under
+the race detector (`go test -race -short ./...`).
 
 ## Benchmarks
 
@@ -197,6 +247,17 @@ go tool pprof 'http://localhost:6060/debug/pprof/mutex?seconds=10'
 go test -run '^$' -bench DBGetAbsent ./internal/storage
 ```
 
+## Design decisions
+
+| Decision | Why |
+| --- | --- |
+| The LSM is the Raft snapshot | It already holds the applied index and the dedup table in the same batch as each write, so taking a snapshot is a sync, not a copy |
+| Group commit, one batch in flight per follower | One fsync covers every entry that arrived meanwhile: 7.5× more writes/s at the same latency |
+| ReadIndex rather than leases | Leases assume bounded clock drift; ReadIndex costs one heartbeat round and is safe without it |
+| Snapshots ship key-value pairs, not SST files | The pairs are the minimal state and the follower's LSM lays them out its own way; shipping files would be faster only for very large databases |
+| Crash-stop on a failed fsync | Continuing could break a promise already made (a vote, an acknowledged entry); restarting recovers from the last good record |
+| `storage` and `raft` know nothing of each other | Each is tested on its own; the KV package is the only place they meet |
+
 ## Roadmap
 
 - [x] Write-ahead log with crash recovery
@@ -214,6 +275,15 @@ go test -run '^$' -bench DBGetAbsent ./internal/storage
 - [x] Benchmarks
 - [x] Raft log compaction
 - [x] `InstallSnapshot` for followers behind the compacted log
+
+Possible next steps:
+
+- [ ] Prefix compression and restart points in SSTable blocks
+- [ ] LRU block cache
+- [ ] Lease-based reads
+- [ ] Cluster membership changes (joint consensus or single-server changes)
+- [ ] Drop the LSM's own WAL, since Raft's log already provides durability
+- [ ] Multi-host deployment with real network faults (containers + `tc netem`)
 
 ## References
 
