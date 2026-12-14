@@ -138,7 +138,9 @@ func dirContents(t *testing.T, dir string) []string {
 func TestDBRemovesObsoleteFiles(t *testing.T) {
 	dir := t.TempDir()
 	db := openDB(t, dir)
-	for i := range 3 {
+	// Two flushes plus the recovered log stay below l0CompactionTrigger, so
+	// no background compaction adds tables while the directory is checked.
+	for i := range l0CompactionTrigger - 2 {
 		db.Put(fmt.Appendf(nil, "k%d", i), []byte("v"))
 		forceFlush(t, db)
 	}
@@ -155,8 +157,9 @@ func TestDBRemovesObsoleteFiles(t *testing.T) {
 	if got := filesOfType(t, dir, fileTypeTable); !slices.Equal(got, tables) {
 		t.Fatalf("tables on disk = %v, live = %v", got, tables)
 	}
-	if len(tables) != 4 {
-		t.Fatalf("%d live tables, want 4: three flushes and the recovered log", len(tables))
+	if len(tables) != l0CompactionTrigger-1 {
+		t.Fatalf("%d live tables, want %d: one per flush and the recovered log",
+			len(tables), l0CompactionTrigger-1)
 	}
 	want := []string{
 		"CURRENT", "LOCK",
